@@ -1,9 +1,6 @@
-from atexit import register
-from collections import defaultdict
-from pathlib import Path
 from tqdm import tqdm
 
-from exporter.base_elements import should_export_element
+from exporter.base_elements import EXPORT_BATCH_SIZE, should_export_element
 from .elements import *
 from ..__init__ import conversation_filename, format_message_time
 
@@ -14,14 +11,11 @@ template = env.get_template('template/template.html')
 
 class HtmlExportManager:
     def __init__(self,dbman,queries, output_path, task_type, with_id=False):
-
-        self.export_queue: dict[Path:list] = defaultdict(list)
         self.dbman = dbman
         self.queries = queries
         self.output_path = output_path
         self.task_type = task_type
         self.with_id = with_id
-        register(self.save)
 
     def process(self):
         Exporter = C2cHtmlExporter if self.task_type == "c2c" else GroupHtmlExporter
@@ -64,15 +58,26 @@ class HtmlExportManager:
                 remark,
             )
             html_path = self.output_path / f"{filename}.html"
-            for message in tqdm(query.all()):
-                exporter = Exporter(message)
-                self.export_queue[html_path].append(exporter.content_dict)
+            temp_path = html_path.with_suffix(".html.tmp")
 
-    def save(self):
-        for path in self.export_queue:
-            html_content = template.render(title = path.stem, messages = self.export_queue[path])
-            with path.open(mode="w", encoding="utf-8") as f:
-                f.write(html_content)
+            def iter_messages():
+                for message in tqdm(
+                    query.yield_per(EXPORT_BATCH_SIZE),
+                    desc=f"[子任务 {interlocutor_uid}]",
+                ):
+                    yield Exporter(message).content_dict
+
+            try:
+                with temp_path.open(mode="w", encoding="utf-8") as output_file:
+                    for chunk in template.generate(
+                        title=html_path.stem,
+                        messages=iter_messages(),
+                    ):
+                        output_file.write(chunk)
+                temp_path.replace(html_path)
+            except Exception:
+                temp_path.unlink(missing_ok=True)
+                raise
 
 class BaseExporter:
     def __init__(self, message):

@@ -1,9 +1,6 @@
-from atexit import register
-from collections import defaultdict
-from pathlib import Path
 from tqdm import tqdm
 
-from exporter.base_elements import should_export_element
+from exporter.base_elements import EXPORT_BATCH_SIZE, should_export_element
 from .elements import *
 from ..__init__ import conversation_filename, format_message_time
 
@@ -12,14 +9,11 @@ __all__ = ["TxtExportManager"]
 
 class TxtExportManager:
     def __init__(self,dbman,queries, output_path, task_type, with_id=False):
-
-        self.export_queue: dict[Path:list] = defaultdict(list)
         self.dbman = dbman
         self.queries = queries
         self.output_path = output_path
         self.task_type = task_type
         self.with_id = with_id
-        register(self.save)
 
     def process(self):
         Exporter = C2cTxtExporter if self.task_type == "c2c" else GroupTxtExporter
@@ -63,15 +57,18 @@ class TxtExportManager:
                 remark,
             )
             txt_path = self.output_path / f"{filename}.txt"
-            for message in tqdm(query.all(), desc=f"[子任务 {task_index}/{task_total}]"):
-                exporter = Exporter(message)
-                self.export_queue[txt_path].append(exporter.content_str)
-
-    def save(self):
-        for path in self.export_queue:
-            with path.open(mode="w+", encoding="utf-8") as f:
-                for content in self.export_queue[path]:
-                    f.write(content)
+            temp_path = txt_path.with_suffix(".txt.tmp")
+            try:
+                with temp_path.open(mode="w", encoding="utf-8") as output_file:
+                    for message in tqdm(
+                        query.yield_per(EXPORT_BATCH_SIZE),
+                        desc=f"[子任务 {task_index}/{task_total}]",
+                    ):
+                        output_file.write(Exporter(message).content_str)
+                temp_path.replace(txt_path)
+            except Exception:
+                temp_path.unlink(missing_ok=True)
+                raise
 
 class BaseExporter:
     def __init__(self, message):

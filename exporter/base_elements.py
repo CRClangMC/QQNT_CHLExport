@@ -1,8 +1,10 @@
 from ast import literal_eval
 from functools import lru_cache
+import os
 from pathlib import Path
 import re
 import shutil
+import tempfile
 from lxml import etree as lxml_etree
 
 from humanize import naturalsize
@@ -16,6 +18,10 @@ voice_path = ""
 voice_source_paths = ()
 export_media = True
 MEDIA_ELEMENT_TYPES = {2, 3, 4, 5, 6}
+EXPORT_BATCH_SIZE = 500
+image_cache_stats = {'images': 0, 'hits': 0, 'misses': 0}
+voice_cache_stats = {'voices': 0, 'hits': 0, 'misses': 0}
+video_path_stats = {'videos': 0, 'with_path': 0, 'without_path': 0}
 
 __all__ = [
     "should_export_element",
@@ -44,6 +50,54 @@ def readable_file_size(file_size):
     return naturalsize(file_size, binary=True, format="%.2f") if file_size else None
 
 
+def _raise_walk_error(error):
+    raise error
+
+
+@lru_cache(maxsize=1)
+def _qq_crc64_table():
+    table = [0] * 256
+    for index in range(256):
+        value = index
+        for _ in range(8):
+            value = value >> 1 ^ -7661587058870466123 if value & 1 else value >> 1
+        table[index] = value
+    return tuple(table)
+
+
+def _qq_crc64(value):
+    table = _qq_crc64_table()
+    result = -1
+    for char in value:
+        result = table[(ord(char) ^ result) & 255] ^ result >> 8
+    return result
+
+
+def _legacy_image_cache_path(source_path, folder, md5_value):
+    cache_name = f"Cache_{_qq_crc64(f'{folder}:{md5_value.upper()}'):x}"
+    return source_path / folder / cache_name[-3:] / cache_name
+
+
+def _copy_media_file(source, destination):
+    destination.parent.mkdir(parents=True, exist_ok=True)
+    if destination.is_file() and destination.stat().st_size == source.stat().st_size:
+        return
+
+    descriptor, temporary_name = tempfile.mkstemp(
+        prefix=f".{destination.name}.",
+        suffix=".tmp",
+        dir=destination.parent,
+    )
+    os.close(descriptor)
+    temporary_path = Path(temporary_name)
+    try:
+        shutil.copy2(source, temporary_path)
+        temporary_path.replace(destination)
+    except Exception:
+        temporary_path.unlink(missing_ok=True)
+        raise
+
+
 class BaseText:
     def __init__(self, element):
         self.text = element.text
@@ -60,7 +114,21 @@ class BaseImage:
         self.file_name = element.fileName
         self.readable_size = readable_file_size(element.fileSize)
         self.file_path = element.imageFilePath
-        self.file_url = element.imageUrlOrigin
+        self.file_url = (
+            element.imageUrlOrigin
+            or element.imageUrlHigh
+            or element.imageUrlLow
+        )
+        if self.file_url:
+            self.file_url = self.file_url.strip()
+            if self.file_url.startswith('/download?appid='):
+                self.file_url = (
+                    'https://multimedia.nt.qq.com.cn' + self.file_url
+                )
+            elif self.file_url.startswith('download?appid='):
+                self.file_url = (
+                    'https://multimedia.nt.qq.com.cn/' + self.file_url
+                )
 
         md5_candidates = self._get_md5_candidates(element)
         self.cache_path = self._get_cache_path(
@@ -69,6 +137,9 @@ class BaseImage:
             Path(pic_source_path) if pic_source_path else Path(pic_path),
             Path(pic_path),
         )
+        if export_media:
+            image_cache_stats['images'] += 1
+            image_cache_stats['hits' if self.cache_path else 'misses'] += 1
 
         self.content = self._get_content()
 
@@ -76,42 +147,20 @@ class BaseImage:
     @lru_cache(maxsize=4096)
     def _get_cache_path(original, md5_candidates, source_path, output_path):
         for md5_value in md5_candidates:
-            cached_file = BaseImage._find_modern_cache_file(source_path, md5_value)
-            if cached_file:
-                output_path.mkdir(parents=True, exist_ok=True)
-                destination = output_path / f"{md5_value}{cached_file.suffix.lower()}"
-                if not destination.exists() or destination.stat().st_size != cached_file.stat().st_size:
-                    shutil.copy2(cached_file, destination)
+            # QQ's legacy cache path is deterministic, so check it before
+            # building an index of the entire media cache.
+            folder = "chatimg" if original else "chatraw"
+            legacy_path = _legacy_image_cache_path(source_path, folder, md5_value)
+            if legacy_path.is_file() and legacy_path.stat().st_size:
+                destination = output_path / legacy_path.name
+                _copy_media_file(legacy_path, destination)
                 return destination
 
-        if not md5_candidates:
-            return None
-
-        def crc64(raw_str):
-            _crc64_table = [0] * 256
-            for i in range(256):
-                bf = i
-                for _ in range(8):
-                    bf = bf >> 1 ^ -7661587058870466123 if bf & 1 else bf >> 1
-                _crc64_table[i] = bf
-            value = -1
-            for char in raw_str:
-                value = _crc64_table[(ord(char) ^ value) & 255] ^ value >> 8
-            return value
-
-        # original == 0 指未发原图，图片存于chatraw
-        # original == 1 指发送原图，压缩后的图片存于chatimg,下载后原图存于chatraw
-        folder = "chatimg" if original else "chatraw"
-        raw_str = f"{folder}:{md5_candidates[0].upper()}"
-        crc64_value = crc64(raw_str)
-        file_name = f"Cache_{crc64_value:x}"
-        legacy_path = source_path / folder / file_name[-3:] / file_name
-        if legacy_path.is_file() and legacy_path.stat().st_size:
-            output_path.mkdir(parents=True, exist_ok=True)
-            destination = output_path / legacy_path.name
-            if not destination.exists():
-                shutil.copy2(legacy_path, destination)
-            return destination
+            cached_file = BaseImage._find_modern_cache_file(source_path, md5_value)
+            if cached_file:
+                destination = output_path / f"{md5_value}{cached_file.suffix.lower()}"
+                _copy_media_file(cached_file, destination)
+                return destination
 
         return None
 
@@ -152,16 +201,23 @@ class BaseImage:
             return {}
 
         candidates = {}
-        for path in source_path.rglob('*'):
-            if not path.is_file() or path.name.endswith('.tmp') or path.stat().st_size == 0:
-                continue
-            match = re.match(r'(?i)^([0-9a-f]{32})', path.name)
-            if not match:
-                continue
-            md5_value = match.group(1).lower()
-            current = candidates.get(md5_value)
-            if current is None or BaseImage._cache_file_rank(path, md5_value) < BaseImage._cache_file_rank(current, md5_value):
-                candidates[md5_value] = path
+        for directory, _, filenames in os.walk(
+            source_path, onerror=_raise_walk_error, followlinks=False
+        ):
+            base_path = Path(directory)
+            for filename in filenames:
+                if filename.endswith('.tmp'):
+                    continue
+                match = re.match(r'(?i)^([0-9a-f]{32})', filename)
+                if not match:
+                    continue
+                path = base_path / filename
+                if path.stat().st_size == 0:
+                    continue
+                md5_value = match.group(1).lower()
+                current = candidates.get(md5_value)
+                if current is None or BaseImage._cache_file_rank(path, md5_value) < BaseImage._cache_file_rank(current, md5_value):
+                    candidates[md5_value] = path
         return candidates
 
     @staticmethod
@@ -191,6 +247,9 @@ class BaseVoice:
         self.file_name = element.fileName
         self.readable_size = readable_file_size(element.fileSize)
         self.cache_path = self._export_voice_file(self.file_name)
+        if export_media:
+            voice_cache_stats['voices'] += 1
+            voice_cache_stats['hits' if self.cache_path else 'misses'] += 1
 
         self.content = self._get_content()
 
@@ -206,13 +265,9 @@ class BaseVoice:
             return None
 
         destination_dir = Path(voice_path)
-        destination_dir.mkdir(parents=True, exist_ok=True)
         suffix = '.silk' if BaseVoice._is_silk(source) else source.suffix.lower()
         destination = destination_dir / f'{source.stem}{suffix}'
-        if destination.is_file() and destination.stat().st_size > 0:
-            return destination
-
-        shutil.copy2(source, destination)
+        _copy_media_file(source, destination)
         return destination
 
     @staticmethod
@@ -222,9 +277,14 @@ class BaseVoice:
         for source_path in source_paths:
             if not source_path.is_dir():
                 continue
-            for path in source_path.rglob('*'):
-                if path.is_file() and path.stat().st_size > 0:
-                    index.setdefault(path.name.lower(), path)
+            for directory, _, filenames in os.walk(
+                source_path, onerror=_raise_walk_error, followlinks=False
+            ):
+                base_path = Path(directory)
+                for filename in filenames:
+                    path = base_path / filename
+                    if path.is_file() and path.stat().st_size > 0:
+                        index.setdefault(filename.lower(), path)
         return index
 
     @staticmethod
@@ -243,6 +303,9 @@ class BaseVideo:
         self.file_name = element.fileName
         self.readable_size = readable_file_size(element.fileSize)
         self.path = element.videoPath
+        if export_media:
+            video_path_stats['videos'] += 1
+            video_path_stats['with_path' if self.path else 'without_path'] += 1
 
         self.content = self._get_content()
 

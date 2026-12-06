@@ -78,6 +78,9 @@ def main():
     group_queries = dbman.group_messages(group_filters) if export_group else None
 
     for output_type in config["output_format"]:
+        base_elements.image_cache_stats.update(images=0, hits=0, misses=0)
+        base_elements.voice_cache_stats.update(voices=0, hits=0, misses=0)
+        base_elements.video_path_stats.update(videos=0, with_path=0, without_path=0)
         c2c_exporter = exporter_map[output_type]
         group_exporter = exporter_map[output_type]
 
@@ -87,6 +90,42 @@ def main():
             run_single("group", group_queries, group_exporter, group_path, dbman, with_id)
 
         logging.info(f"成功导出{output_type}格式")
+        if base_elements.export_media:
+            stats = base_elements.image_cache_stats
+            if stats['images'] and not stats['hits']:
+                logging.warning(
+                    '图片缓存未命中: %d/%d 个图片消息未找到本地文件；源目录=%s；'
+                    '未命中的图片只能保留数据库提供的路径或 URL',
+                    stats['misses'],
+                    stats['images'],
+                    base_elements.pic_source_path,
+                )
+            elif stats['hits']:
+                logging.info(
+                    '图片导出状态: 本地缓存成功导出 %d 个图片消息',
+                    stats['hits'],
+                )
+
+            voice_stats = base_elements.voice_cache_stats
+            if voice_stats['voices']:
+                logging.info(
+                    '语音导出状态: 本地文件已导出 %d/%d 个语音消息，未找到 %d 个',
+                    voice_stats['hits'],
+                    voice_stats['voices'],
+                    voice_stats['misses'],
+                )
+
+            video_stats = base_elements.video_path_stats
+            if video_stats['videos']:
+                logging.info(
+                    '视频导出状态: %d/%d 个视频消息保留了数据库路径，%d 个没有路径；'
+                    '当前导出仅保留路径，不复制视频文件',
+                    video_stats['with_path'],
+                    video_stats['videos'],
+                    video_stats['without_path'],
+                )
+        else:
+            logging.info('媒体导出状态: 已禁用')
 
 
 if __name__ == '__main__':

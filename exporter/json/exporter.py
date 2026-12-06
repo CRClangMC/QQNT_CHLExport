@@ -2,7 +2,7 @@ from pathlib import Path
 from json import dump
 from tqdm import tqdm
 
-from exporter.base_elements import should_export_element
+from exporter.base_elements import EXPORT_BATCH_SIZE, should_export_element
 from exporter.txt.elements import *
 from ..__init__ import conversation_filename, format_message_time
 
@@ -20,73 +20,95 @@ class JsonExportManager:
     def process(self):
         Exporter = C2cJsonExporter if self.task_type == "c2c" else GroupJsonExporter
         task_total = len(self.queries)
-        for task_index, (interlocutor_uid, query) in enumerate(self.queries.items(), 1):
-            if self.task_type == "c2c":
-                profile_info = self.dbman.profile_info(interlocutor_uid)
-                nickname = profile_info.nickname if profile_info else None
-                remark = profile_info.remark if profile_info else None
-                if profile_info:
-                    filename = (
-                        profile_info.remark
-                        or profile_info.nickname
-                        or getattr(profile_info, 'qq_num', None)
-                        or getattr(profile_info, 'uid', None)
-                    )
-                    if filename is None:
-                        filename = interlocutor_uid
-                elif query.first().mapping:
-                    filename = query.first().mapping.qq_num
-                else:
-                    filename = query.first().interlocutor_num
-                identifier = (
-                    getattr(profile_info, 'qq_num', None)
-                    if profile_info else None
-                ) or (
-                    query.first().mapping.qq_num
-                    if query.first().mapping else query.first().interlocutor_num
+        total_exported_messages = 0
+        with tqdm(
+            total=task_total,
+            desc='导出会话',
+            unit='个',
+            bar_format='{desc}: {percentage:3.0f}%|{bar}| {n_fmt}/{total_fmt} {unit} {postfix}',
+        ) as task_progress:
+            for interlocutor_uid, query in self.queries.items():
+                task_progress.set_postfix_str(
+                    f'已导出消息数：{total_exported_messages:08d}',
+                    refresh=False,
                 )
-            else:
-                group_info = self.dbman.group_info(query.first().mixed_group_num)
-                nickname = group_info.name if group_info else None
-                remark = group_info.remark if group_info else None
-                if group_info:
-                    filename = (
-                        group_info.remark
-                        or group_info.name
-                        or getattr(group_info, 'group_number', None)
-                    )
-                    if filename is None:
-                        filename = query.first().mixed_group_num
-                else:
-                    filename = query.first().mixed_group_num
-                identifier = (
-                    getattr(group_info, 'group_number', None)
-                    if group_info else None
-                ) or query.first().mixed_group_num
-
-            filename = conversation_filename(
-                filename,
-                self.with_id,
-                identifier,
-                nickname,
-                remark,
-            )
-            json_path = self.output_path / f"{filename}.json"
-            temp_path = json_path.with_suffix(".json.tmp")
-            with temp_path.open(mode="w", encoding="utf-8") as file:
-                file.write("[")
-                first_message = True
-                for message in tqdm(query.all(), desc=f"[子任务 {task_index}/{task_total}]"):
-                    if first_message:
-                        first_message = False
+                if self.task_type == "c2c":
+                    profile_info = self.dbman.profile_info(interlocutor_uid)
+                    nickname = profile_info.nickname if profile_info else None
+                    remark = profile_info.remark if profile_info else None
+                    if profile_info:
+                        filename = (
+                            profile_info.remark
+                            or profile_info.nickname
+                            or getattr(profile_info, 'qq_num', None)
+                            or getattr(profile_info, 'uid', None)
+                        )
+                        if filename is None:
+                            filename = interlocutor_uid
+                    elif query.first().mapping:
+                        filename = query.first().mapping.qq_num
                     else:
-                        file.write(",")
-                    file.write("\n")
-                    dump(Exporter(message).content_dict, file, ensure_ascii=False, indent=2)
-                if not first_message:
-                    file.write("\n")
-                file.write("]")
-            temp_path.replace(json_path)
+                        filename = query.first().interlocutor_num
+                    identifier = (
+                        getattr(profile_info, 'qq_num', None)
+                        if profile_info else None
+                    ) or (
+                        query.first().mapping.qq_num
+                        if query.first().mapping else query.first().interlocutor_num
+                    )
+                else:
+                    group_info = self.dbman.group_info(query.first().mixed_group_num)
+                    nickname = group_info.name if group_info else None
+                    remark = group_info.remark if group_info else None
+                    if group_info:
+                        filename = (
+                            group_info.remark
+                            or group_info.name
+                            or getattr(group_info, 'group_number', None)
+                        )
+                        if filename is None:
+                            filename = query.first().mixed_group_num
+                    else:
+                        filename = query.first().mixed_group_num
+                    identifier = (
+                        getattr(group_info, 'group_number', None)
+                        if group_info else None
+                    ) or query.first().mixed_group_num
+
+                filename = conversation_filename(
+                    filename,
+                    self.with_id,
+                    identifier,
+                    nickname,
+                    remark,
+                )
+                json_path = self.output_path / f"{filename}.json"
+                temp_path = json_path.with_suffix(".json.tmp")
+                with temp_path.open(mode="w", encoding="utf-8") as file:
+                    file.write("[")
+                    first_message = True
+                    for message in query.yield_per(EXPORT_BATCH_SIZE):
+                        if first_message:
+                            first_message = False
+                        else:
+                            file.write(",")
+                        file.write("\n")
+                        dump(Exporter(message).content_dict, file, ensure_ascii=False, indent=2)
+                        total_exported_messages += 1
+                        if total_exported_messages % 50 == 0:
+                            task_progress.set_postfix_str(
+                                f'已导出消息数：{total_exported_messages:08d}',
+                                refresh=True,
+                            )
+                    if not first_message:
+                        file.write("\n")
+                    file.write("]")
+                temp_path.replace(json_path)
+                task_progress.set_postfix_str(
+                    f'已导出消息数：{total_exported_messages:08d}',
+                    refresh=False,
+                )
+                task_progress.update(1)
 
 
 class BaseExporter:
