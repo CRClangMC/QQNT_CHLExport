@@ -162,7 +162,7 @@ python .\chat_history_stats_all.py "D:\QQExport\c2c"
 ## 鸣谢
 
 - [Tealina28/QQNT_Export](https://github.com/Tealina28/QQNT_Export)
-- [NapNeko/qq_dump_db](https://github.com/NapNeko/qq_dump_db)
+- [xiwangly2/qq_dump_db](https://github.com/xiwangly2/qq_dump_db)
 
 感谢以上开源项目及其作者的工作与分享。本项目在相关工作基础上进行了修改和适配，并且优化了一些可视化逻辑和运行速度；请同时遵循各项目自身的许可协议及使用说明。
 
