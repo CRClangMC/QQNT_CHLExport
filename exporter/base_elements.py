@@ -16,6 +16,7 @@ pic_path = ""
 pic_source_path = ""
 voice_path = ""
 voice_source_paths = ()
+output_root = None
 export_media = True
 MEDIA_ELEMENT_TYPES = {2, 3, 4, 5, 6}
 EXPORT_BATCH_SIZE = 500
@@ -36,6 +37,7 @@ __all__ = [
     "BaseApplication",
     "BaseCall",
     "BaseFeed",
+    "relative_media_path",
 ]
 
 
@@ -98,6 +100,54 @@ def _copy_media_file(source, destination):
         raise
 
 
+def relative_media_path(path):
+    path = Path(path)
+    if not output_root:
+        return path.as_posix()
+    try:
+        return Path(os.path.relpath(str(path), str(output_root))).as_posix()
+    except (OSError, ValueError):
+        return path.as_posix()
+
+
+def _detect_image_extension(path):
+    try:
+        with Path(path).open("rb") as file:
+            header = file.read(32)
+    except OSError:
+        return ""
+    if header.startswith(b"\xff\xd8\xff"):
+        return ".jpg"
+    if header.startswith(b"\x89PNG\r\n\x1a\n"):
+        return ".png"
+    if header.startswith((b"GIF87a", b"GIF89a")):
+        return ".gif"
+    if len(header) >= 12 and header[:4] == b"RIFF" and header[8:12] == b"WEBP":
+        return ".webp"
+    if header.startswith(b"BM"):
+        return ".bmp"
+    if len(header) >= 12 and header[4:8] == b"ftyp":
+        brand = header[8:12]
+        if brand in (b"heic", b"heix", b"hevc", b"hevx"):
+            return ".heic"
+        if brand in (b"mif1", b"msf1"):
+            return ".heif"
+        if brand in (b"avif", b"avis"):
+            return ".avif"
+    if header.startswith(b"\x00\x00\x01\x00"):
+        return ".ico"
+    if header.startswith((b"II*\x00", b"MM\x00*")):
+        return ".tiff"
+    return ""
+
+
+def _image_file_extension(path):
+    suffix = Path(path).suffix.lower()
+    if suffix:
+        return suffix
+    return _detect_image_extension(path) or ".bin"
+
+
 class BaseText:
     def __init__(self, element):
         self.text = element.text
@@ -152,13 +202,13 @@ class BaseImage:
             folder = "chatimg" if original else "chatraw"
             legacy_path = _legacy_image_cache_path(source_path, folder, md5_value)
             if legacy_path.is_file() and legacy_path.stat().st_size:
-                destination = output_path / legacy_path.name
+                destination = output_path / f"{legacy_path.name}{_image_file_extension(legacy_path)}"
                 _copy_media_file(legacy_path, destination)
                 return destination
 
             cached_file = BaseImage._find_modern_cache_file(source_path, md5_value)
             if cached_file:
-                destination = output_path / f"{md5_value}{cached_file.suffix.lower()}"
+                destination = output_path / f"{md5_value}{_image_file_extension(cached_file)}"
                 _copy_media_file(cached_file, destination)
                 return destination
 

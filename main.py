@@ -63,6 +63,7 @@ def main():
         output_path = Path(config["output_path"])
 
     base_elements.voice_path = Path(config.get("voice_path", output_path / "chatvoice"))
+    base_elements.output_root = output_path
 
     export_c2c = config.get("export_c2c", True)
     export_group = config.get("export_group", True)

@@ -2,7 +2,7 @@
 
 本项目用于将 QQNT 本地聊天数据库解密并导出为易读、便于处理的文件，并提供私聊聊天记录统计功能。支持私聊和群聊，可导出 TXT、JSON、HTML 格式，并保证了完全本地运行，在多次本地测试验证后确认了几乎为零的账号安全风险。
 
- **[已验证]** 本项目V1.1.0_Beta对应的可用QQNT版本号：9.9.38-55173 (64位)
+本项目 V2.0.0_Beta 发布时对应的版本号：电脑 QQNT 9.9.39-56063 (64位)，手机 QQ 9.3.85.43200
 
 > 请仅处理你本人有权访问的 QQ 账号及数据。导出的聊天记录、图片和语音可能包含个人隐私，请妥善保管，不要未经授权分享。
 
@@ -12,6 +12,7 @@
 - 导出为 TXT、JSON 或 HTML。
 - 尝试关联 QQ 本地缓存中的图片和语音文件。
 - 自动化流程可调用随项目提供的 `qq_dump_db.exe` 提取并解密数据库，然后修复聊天数据库并执行导出。
+- 支持从 Android 设备通过 adb/root 提取原始数据，并仅使用本地目录完成数据库解密和导出。
 - 根据私聊 JSON 记录生成单文件或目录汇总统计。
 
 ## 工作原理
@@ -32,6 +33,7 @@
 - Python 3.11 或更高版本（项目使用标准库 `tomllib`）
 - 已登录并运行的 QQNT（使用自动提取流程时）
 - 有权读取的 QQ 本地数据目录
+- Android 设备（使用 Android 导出时）：已开启 USB 调试并具备 root 权限；未安装 adb 时会自动下载 platform-tools
 
 ## 安装
 
@@ -89,9 +91,71 @@ python .\auto_run_output.py -qq 你的QQ号 -lock_db_dir "<聊天消息默认保
 
 JSON、TXT 和 HTML 导出会分批读取消息并逐条写入临时文件，完成后再替换目标文件，减少大聊天记录的内存占用。图片会优先按 QQ 缓存路径直接查找；未命中时才建立缓存索引。图片和语音文件以文件复制方式写出，不会将整个媒体文件读入内存；语音缓存索引会在当前进程中复用。
 
+JSON 中由导出器生成的媒体路径使用相对导出目录的写法并统一为正斜杠，例如 `chatpic/xxx.jpg`、`chatvoice/xxx.silk`；数据库原有的手机侧路径、URL 和聊天正文不会被改写。`chatpic` 中无后缀的缓存文件会根据文件头魔数补上真实扩展名（如 `.jpg`、`.png`、`.gif`、`.webp` 等；无法识别时为 `.bin`）后再复制落盘，不再一律命名为 `.jpg`。
+
 视频仅保留数据库中的路径，不会复制视频文件；日志会汇总语音本地文件和视频路径状态。
 
-### 方法二：使用配置文件手动导出
+### 方法二：Android 直连导出
+
+Android 导出分为两步：先从设备提取原始数据，再由 `auto_run_output.py` 在本地解密并导出。
+
+1. 设备需开启 USB 调试并具备 root 权限。若电脑上没有 `adb`，`android_extract.py` 会自动下载 Google 官方 `platform-tools` 到项目目录下的 `platform-tools/`（支持 Windows、macOS 和 Linux）。检测到多个 Android 设备时会列出设备名称和序列号，输入对应编号即可开始提取。
+2. 运行提取脚本（默认输出到 `android_dump`）：
+
+```powershell
+python .\android_extract.py -o "D:\AndroidQQDump"
+```
+
+脚本使用 `adb exec-out tar` 流式提取 `/data/data/com.tencent.mobileqq` 和 `/storage/emulated/0/Android/data/com.tencent.mobileqq`，并在存在时一并提取 `/storage/emulated/0/Tencent/MobileQQ/chatpic` 与 `/storage/emulated/0/Tencent/MobileQQ/<QQ号>/ptt`（可用 `--no-media` 关闭媒体目录提取）。提取过程不进行任何解密、数据库解析或密钥推导。
+
+提取完成后，输出目录中会包含：
+
+- `extracted/`：普通目录，包含可安全解出的文件，例如 `data/data/com.tencent.mobileqq/databases/nt_db`、`data/data/com.tencent.mobileqq/files/uid` 等。
+- `qq_android_full.tar`：全量 tar 归档；无法安全解出的特殊文件、符号链接或路径异常条目仍保留在归档中。
+- `manifest.json`：记录设备、归档、解出目录、`nt_db` 路径、媒体目录及跳过条目统计。
+- `qq_android_tar.stderr.log`：设备侧 tar 的标准错误输出。
+
+从设备提取前会显示安全提示：QQ 运行时可能持续写入数据库，直接提取可能导致数据库损坏；提取期间将临时禁用 QQ 应用，**QQ 桌面图标会消失，QQ 后台进程会被暂停/停止**。需要输入 `accept` 确认后才会开始提取，tar 传输完成后会自动重新启用 QQ（桌面图标和后台进程恢复）。即使进程被强制结束，也可以随时运行以下命令手动恢复 QQ：
+
+```powershell
+python .\android_extract.py -enable_qq -o "D:\AndroidQQDump"
+```
+
+`-enable_qq` 会立即重新启用设备上的 QQ；如果检测到同一输出目录下正在运行的提取任务，会通知其停止传输并保留断点（QQ 恢复后传输停止）。`-disable_qq` 可跳过 `accept` 确认，直接禁用 QQ 并开始提取（仍提示：无法绝对保证数据库完整性）。
+
+提取过程会显示进度条。中途中断后重新运行同一命令会自动断点续传：未完成的 tar 保留为 `qq_android_full.tar.part`，已完成的全量归档会被复用并继续解出剩余文件。传入 `-return`（或 `--return`）会忽略已有断点与归档，删除旧的归档和解出目录后从头重新提取。
+
+tar 通过 `adb exec-out` 直接以标准输出流式传输到电脑，不会在手机存储中生成 tar 文件或其他大文件；设备端只进行读取。
+
+3. 使用提取出的数据执行本地解密和导出（不会调用 adb）：
+
+```powershell
+python .\auto_run_output.py -android -qq 你的QQ号 -lock_db_dir "D:\AndroidQQDump" -output_dir "D:\QQExport" -c2c -nogroup -format json
+```
+
+`-android` 作为开关启用 Android 本地导出；`-qq` 指定 QQ 号，`-lock_db_dir` 可直接指向 `android_dump` 输出总目录，也可指向 `android_dump\extracted`、`com.tencent.mobileqq` 包目录、`databases\nt_db`、具体 `nt_qq_*` 账号目录或备份总目录；程序会自动定位 `databases\nt_db\nt_qq_<hash>\nt_msg.db`。当存在多个 `nt_qq_*` 账号目录时，会根据 `-qq` 和 `files/uid/<QQ号>###<QUID>` 文件名或 `gpro_v1-6_u_<QUID>.db` 自动匹配账号，匹配不到时可用 `-android_uid` 手动指定。
+
+并支持 `-output_dir`、`-c2c`、`-group`、`-noc2c`、`-nogroup`、`-format`、`-withid`、`-nomedia`、`-continue`、`-keeptemp` 等原有参数。旧用法 `--android "<nt_db目录>"` 仍保留兼容。如果 `-lock_db_dir` 指向的 `android_dump` 目录中只有 `qq_android_full.tar` 或未完成的 `.part`，程序会提示先重新运行 `android_extract.py` 完成解出。
+
+Android 分支会自动从 `files/uid` 下的 `<QQ号>###<QUID>` 文件名或 `nt_db` 中的 `gpro_v1-6_u_<QUID>.db` 识别 QUID；按 `md5(md5(QUID)+token)` 生成口令，再以数据库正文前 16 字节为 salt 执行 PBKDF2-HMAC-SHA512（4000 次）得到 AES-256-CBC 逐页解密密钥。`gpro` 数据库（`Guild DB` 头）会被跳过；若存在 `-wal` 文件，会按 WAL 帧自行回放并修正数据库页数和 page1 的页数记录。`nt_msg.db` 解密后仍由 `copy_tables_from_corrupt.py` 修复，原库会保留为 `nt_msg_original_corrupt.db`。自动生成的 `config.toml` 为无 BOM 的 UTF-8。
+
+若不是由 `android_extract.py` 标准提取出的数据库，可使用以下手动参数直接指定 QUID、token 或密钥/口令：
+
+- `-android_uid QUID`：手动指定 QUID，跳过 `files/uid` 和 `gpro` 文件名识别。
+- `-android_token TOKEN`：手动指定 8 字节 token（8 个 ASCII 字符或 16 位十六进制），覆盖数据库头中的 token。
+- `-android_key KEY`：手动指定密钥。64 位十六进制按原始 AES 密钥使用；其他字符串按 SQLCipher 口令（PBKDF2-HMAC-SHA512，4000 次）使用；也支持 `数据库名=密钥` 形式，可重复指定。`raw:`/`pass:` 前缀可强制指定类型。
+- `-android_passphrase PASSWORD`：所有数据库使用指定 SQLCipher 口令。
+- `-android_key_map keys.json`：从 JSON 文件读取密钥映射；键可为数据库文件名、库名或数据库正文 16 字节 salt 的十六进制，值可为原始密钥（64 位十六进制）或 SQLCipher 口令。兼容桌面 `key_map.json` 的 `{"key_map": {"salt": "key"}}` 结构。
+
+示例：
+
+```powershell
+python .\auto_run_output.py -android -qq 你的QQ号 -lock_db_dir "D:\AndroidQQDump\extracted\data\data\com.tencent.mobileqq\databases\nt_db" -output_dir "D:\QQExport" -format json -android_uid "u_你的QUID" -android_key "64位十六进制原始密钥"
+
+python .\auto_run_output.py -android -qq 你的QQ号 -lock_db_dir "D:\AndroidQQDump\extracted\data\data\com.tencent.mobileqq\databases\nt_db" -output_dir "D:\QQExport" -format json -android_key "nt_msg.db=64位十六进制密钥" -android_key "profile_info.db=SQLCipher口令"
+```
+
+### 方法三：使用配置文件手动导出
 
 1. 将 `example.toml` 复制为自己的配置文件（例如 `config.toml`）。
 2. 编辑配置，设置数据库目录、媒体目录、输出目录、筛选条件和输出格式。

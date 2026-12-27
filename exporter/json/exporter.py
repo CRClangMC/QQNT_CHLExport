@@ -2,11 +2,39 @@ from pathlib import Path
 from json import dump
 from tqdm import tqdm
 
-from exporter.base_elements import EXPORT_BATCH_SIZE, should_export_element
+from exporter.base_elements import EXPORT_BATCH_SIZE, relative_media_path, should_export_element
 from exporter.txt.elements import *
 from ..__init__ import conversation_filename, format_message_time
 
 __all__ = ["JsonExportManager"]
+
+
+class JsonImage(Image):
+    def _get_content(self):
+        local_path = None
+        if self.cache_path:
+            local_path = (
+                f"{self.text}{relative_media_path(self.cache_path)} "
+                f"{self.readable_size}"
+            )
+        return "[图片]", "\n".join(
+            part for part in [
+                local_path,
+                self.file_path,
+                self.file_url
+            ] if part
+        )
+
+
+class JsonVoice(Voice):
+    def _get_content(self):
+        return "[语音]", "\n".join(
+            part for part in [
+                f"{self.voice_len}″ {self.voice_text}",
+                relative_media_path(self.cache_path) if self.cache_path else self.file_name,
+                self.readable_size
+            ] if part
+        )
 
 
 class JsonExportManager:
@@ -118,9 +146,9 @@ class BaseExporter:
         self.contents = []
         self.elements_map = {
             1: Text,
-            2: Image,
+            2: JsonImage,
             3: File,
-            4: Voice,
+            4: JsonVoice,
             5: Video,
             6: Emoji,
             8: Notice,
