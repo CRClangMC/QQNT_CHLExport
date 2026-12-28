@@ -2,7 +2,7 @@
 
 本项目用于将 QQNT 本地聊天数据库解密并导出为易读、便于处理的文件，并提供私聊聊天记录统计功能。支持私聊和群聊，可导出 TXT、JSON、HTML 格式，并保证了完全本地运行，在多次本地测试验证后确认了几乎为零的账号安全风险。
 
-本项目 V2.0.0_Beta 发布时对应的版本号：电脑 QQNT 9.9.39-56063 (64位)，手机 QQ 9.3.85.43200
+本项目 V2.1.0_Beta 发布时对应的QQ版本号：电脑 QQNT 9.9.39-56063 (64位)，Andriod QQ 9.3.85.43200， IOS QQ 9.3.55.609
 
 > 请仅处理你本人有权访问的 QQ 账号及数据。导出的聊天记录、图片和语音可能包含个人隐私，请妥善保管，不要未经授权分享。
 
@@ -13,6 +13,7 @@
 - 尝试关联 QQ 本地缓存中的图片和语音文件。
 - 自动化流程可调用随项目提供的 `qq_dump_db.exe` 提取并解密数据库，然后修复聊天数据库并执行导出。
 - 支持从 Android 设备通过 adb/root 提取原始数据，并仅使用本地目录完成数据库解密和导出。
+- 支持 iOS QQ（同为 NTQQ）本地 `AppDomain-com.tencent.mqq` 数据解密导出，以及 iOS 语音/图片缓存匹配。
 - 根据私聊 JSON 记录生成单文件或目录汇总统计。
 
 ## 工作原理
@@ -133,7 +134,17 @@ tar 通过 `adb exec-out` 直接以标准输出流式传输到电脑，不会在
 python .\auto_run_output.py -android -qq 你的QQ号 -lock_db_dir "D:\AndroidQQDump" -output_dir "D:\QQExport" -c2c -nogroup -format json
 ```
 
-`-android` 作为开关启用 Android 本地导出；`-qq` 指定 QQ 号，`-lock_db_dir` 可直接指向 `android_dump` 输出总目录，也可指向 `android_dump\extracted`、`com.tencent.mobileqq` 包目录、`databases\nt_db`、具体 `nt_qq_*` 账号目录或备份总目录；程序会自动定位 `databases\nt_db\nt_qq_<hash>\nt_msg.db`。当存在多个 `nt_qq_*` 账号目录时，会根据 `-qq` 和 `files/uid/<QQ号>###<QUID>` 文件名或 `gpro_v1-6_u_<QUID>.db` 自动匹配账号，匹配不到时可用 `-android_uid` 手动指定。
+`-android` 作为开关启用 Android 本地导出；`-qq` 指定 QQ 号。`-lock_db_dir` 现在可传入任意上级目录（例如 `android_dump`、备份总目录、`com.tencent.mobileqq` 包目录、`databases\nt_db`、具体 `nt_qq_<hash>` 等），程序会递归查找以下结构并自动选择账号：
+
+```text
+Android 数据目录/
+├── databases/nt_db/
+│   └── nt_qq_<hash>/nt_msg.db
+└── files/uid/
+    └── <QQ号>###<QUID>
+```
+
+多个 `nt_qq_*` 账号目录会按 `-qq` 对应的 `files/uid/<QQ号>###<QUID>` 及 `gpro_v1-6_u_<QUID>.db` 自动匹配；程序还会用已知 QUID 逐页探测各账号的 `nt_msg.db` 以自动消歧，多个副本同时匹配时选择 `nt_msg.db` 最新修改的目录。缺失 QUID 材料时可用 `-android_uid` 手动指定。
 
 并支持 `-output_dir`、`-c2c`、`-group`、`-noc2c`、`-nogroup`、`-format`、`-withid`、`-nomedia`、`-continue`、`-keeptemp` 等原有参数。旧用法 `--android "<nt_db目录>"` 仍保留兼容。如果 `-lock_db_dir` 指向的 `android_dump` 目录中只有 `qq_android_full.tar` 或未完成的 `.part`，程序会提示先重新运行 `android_extract.py` 完成解出。
 
@@ -155,7 +166,53 @@ python .\auto_run_output.py -android -qq 你的QQ号 -lock_db_dir "D:\AndroidQQD
 python .\auto_run_output.py -android -qq 你的QQ号 -lock_db_dir "D:\AndroidQQDump\extracted\data\data\com.tencent.mobileqq\databases\nt_db" -output_dir "D:\QQExport" -format json -android_key "nt_msg.db=64位十六进制密钥" -android_key "profile_info.db=SQLCipher口令"
 ```
 
-### 方法三：使用配置文件手动导出
+### 方法三：iOS 本地导出
+
+iOS QQ 也是 NTQQ，数据库包装头、密钥推导（`pass = md5(md5(QUID)+token)`，`PBKDF2-HMAC-SHA512(pass, salt=body[:16], 4000, 32)`）、逐页 AES-256-CBC 解密、WAL 回放、`gpro` 跳过和 `nt_msg.db` 修复流程与 Android 完全一致，只是目录结构和媒体路径不同。
+
+iOS 数据布局示例：
+
+```text
+AppDomain-com.tencent.mqq\
+  Documents\QQNT\DB\nt_db\nt_qq_<hash>\*.db       ← 数据库目录
+  Documents\QQNT\Data\nt_data\nt_qq_<hash>\...    ← Emoji 等数据
+  Documents\<QQ号>\accountInfo.data                ← 含 QUID
+  Documents\contents\<QQ号>\OLSSimpleInfo\currentInfo ← 也含 QUID
+  Library\Preferences\com.tencent.mqq.plist        ← 也可能含 QUID
+  Documents\<QQ号>\Audio\                           ← 语音缓存
+  Documents\<QQ号>\Image\ / image_thumbnail_flash\ / Documents\cache_url_image\ ← 图片缓存候选
+```
+
+导出命令：
+
+```powershell
+python .\auto_run_output.py -ios -qq 你的QQ号 -lock_db_dir "D:\iOSQQDump\" -output_dir "D:\QQExport" -c2c -nogroup -format json
+```
+
+- `-ios` 启用 iOS 本地导出；即使不传 `-ios`，当 `-lock_db_dir` 具备 `AppDomain-com.tencent.mqq` 或 `Documents\QQNT\DB\nt_db` 结构时也会自动识别。
+- `-lock_db_dir` 可传任意上级目录（`AppDomain-com.tencent.mqq`、其下 `Documents\QQNT\DB\nt_db`、某个 `nt_qq_<hash>`、或包含 `AppDomain-com.tencent.mqq` 的备份总目录等），程序会递归查找：
+
+```text
+AppDomain-com.tencent.mqq/
+├── Documents/QQNT/DB/nt_db/
+│   └── nt_qq_<hash>/nt_msg.db
+└── Documents/<QQ号>/accountInfo.data
+```
+
+若 `nt_db` 下有多个 `nt_qq_*` 账号目录，会优先用其中的 `gpro_v1-6_<QQ号>.db` 文件名匹配 `-qq`，并结合 `Documents\<QQ号>\accountInfo.data`、`contents\<QQ号>\OLSSimpleInfo\currentInfo` 等文件中的 QUID 探测各账号 `nt_msg.db` 自动消歧；多个副本同时匹配时选择 `nt_msg.db` 最新修改的目录，也支持通过 `-android_uid` 指定 QUID 辅助识别。
+- QUID 自动解析顺序：`Documents\<QQ号>\accountInfo.data` → `Documents\contents\<QQ号>\OLSSimpleInfo\currentInfo` → `Library\Preferences\com.tencent.mqq.plist` → `-android_uid`。QUID 按定长正则 `u_[A-Za-z0-9_-]{22}` 提取；`gpro_v1-6_<QQ号>.db` 只会把 QQ 号映射到目录，不会被误当成 QUID。
+- `-qq`、`-android_uid`、`-android_token`、`-android_key`、`-android_passphrase`、`-android_key_map`、`-output_dir`、`-c2c`、`-group`、`-noc2c`、`-nogroup`、`-format`、`-withid`、`-nomedia`、`-continue`、`-keeptemp` 等参数与 Android 模式共用。
+- 语音源目录为 `Documents\<QQ号>\Audio\`，按文件名（去扩展名后忽略大小写等于语音元素 `fileName` 的 32 位 MD5）匹配；SILK 文件（含 `\x02#!SILK_V3` 头）会输出为 `chatvoice\<md5>.silk`。
+- iOS 图片元素通常没有本地 `imageFilePath`，而是 `md5HexStr` / `originImageMd5` / `fileName` 加网络 URL。程序会递归扫描图片源目录，按「文件名中包含 32 位十六进制 MD5（忽略大小写）」建立索引，兼容 `<md5>.jpg`、`<md5>`、`<md5>_198.png` 等命名；命中后按文件头魔数确定扩展名并复制为 `chatpic\<md5>.<ext>`，JSON 中写相对路径。找不到本地缓存时只保留数据库提供的 URL，不会联网下载，也不会因此报错或返回非零退出码。
+- 因 iOS 聊天图片缓存可能不在 AppDomain 内（例如位于 AppGroup / Library\Caches），可用 `--ios-pic-source` 额外指定图片缓存目录，可多次使用：
+
+```powershell
+python .\auto_run_output.py -ios -qq 你的QQ号 -lock_db_dir "D:\iOSQQDump\AppDomain-com.tencent.mqq" -output_dir "D:\QQExport" -format json --ios-pic-source "D:\iOSQQDump\AppGroup\Library\Caches" --ios-pic-source "D:\iOSQQDump\AppDomain-com.tencent.mqq\Library\Caches"
+```
+
+- 视频仍只保留数据库路径/URL；`CustomFace` 系列表情暂不复制。
+
+### 方法四：使用配置文件手动导出
 
 1. 将 `example.toml` 复制为自己的配置文件（例如 `config.toml`）。
 2. 编辑配置，设置数据库目录、媒体目录、输出目录、筛选条件和输出格式。
@@ -187,7 +244,7 @@ output_format = ["txt", "json"]
 - `export_c2c`、`export_group` 控制是否导出私聊和群聊。
 - `output_format` 支持 `txt`、`json`、`html`，可以选择一种或多种。
 - 可选配置 `with_id = true` 为导出文件名添加会话QQ号码；`export_media = false` 跳过图片、文件、语音、视频和表情消息内容及媒体文件生成。
-- `pic_source_path`、`voice_source_paths` 用于查找 QQ 原始媒体缓存；找不到对应缓存时，文本记录仍可导出，但媒体内容可能无法还原。
+- `pic_source_path`、`voice_source_paths` 用于查找 QQ 原始媒体缓存；找不到对应缓存时，文本记录仍可导出，但媒体内容可能无法还原。iOS 模式自动生成的配置还会写入 `pic_source_paths = [...]`（可包含多个图片源目录），手动配置时也可使用。图片缓存索引同时支持 Android 的 `Cache_<crc64>` / `<md5><ext>` 命名和 iOS 的「文件名含 32 位 MD5」命名。
 
 ## 聊天记录统计
 

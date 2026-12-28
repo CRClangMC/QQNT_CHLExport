@@ -13,9 +13,11 @@
  6. 调用 python main.py ./config.toml 执行导出
 
 Android 本地导出：
-    python auto_run_output.py -android -qq 你的QQ号 -lock_db_dir "android_dump/extracted/data/data/com.tencent.mobileqq/databases/nt_db" -output_dir "导出目录" -c2c -nogroup -format json
+    python auto_run_output.py -android -qq 你的QQ号 -lock_db_dir "android_dump" -output_dir "导出目录" -c2c -nogroup -format json
     使用 -android 启用，并复用 -qq、-lock_db_dir、-output_dir、-c2c、-group、-noc2c、-nogroup、
     -format、-withid、-nomedia、-continue、-keeptemp 等原有参数；只读取本地数据库目录，不调用 adb。
+    -lock_db_dir 可传任意上级目录（如 android_dump 或备份根目录），程序会递归查找
+    databases/nt_db/nt_qq_<hash>/nt_msg.db 和 files/uid/<QQ号>###<QUID>，并按 -qq 选择账号。
     QUID 自动从 files/uid 或 gpro 文件名识别，按安卓 QQ 包装头推导密钥、逐页解密并回放 -wal。
 
     Android 手动参数（适用于非 android_extract.py 标准提取的数据库，可直接附带密钥/口令）：
@@ -25,6 +27,15 @@ Android 本地导出：
                                       也支持 "数据库名=密钥" 形式
       -android_passphrase PASSWORD    所有数据库使用指定 SQLCipher 口令（PBKDF2-HMAC-SHA512）
       -android_key_map keys.json      密钥映射 JSON 文件（数据库名/库名/salt -> 原始密钥或口令）
+
+    iOS 本地导出（iOS QQ 同为 NTQQ，库格式与密钥推导同 Android）：
+        python auto_run_output.py -ios -qq 你的QQ号 -lock_db_dir "AppDomain-com.tencent.mqq" -output_dir "导出目录" -format json
+        -lock_db_dir 可传任意上级目录（AppDomain-com.tencent.mqq、备份根目录等），程序会递归查找
+        Documents\\QQNT\\DB\\nt_db\\nt_qq_<hash>\\nt_msg.db 和 Documents\\<QQ号>\\accountInfo.data，
+        并根据 -qq 选择账号；未传 -ios 时若目录呈 iOS 结构也会自动识别。
+        QUID 从 Documents\\<QQ号>\\accountInfo.data、contents\\<QQ号>\\OLSSimpleInfo\\currentInfo、
+        Library\\Preferences\\com.tencent.mqq.plist 解析，也可用 -android_uid 手动指定。
+        图片缓存可用 --ios-pic-source 指定额外目录（可多次）。
 """
 import argparse
 import ast
@@ -61,6 +72,14 @@ ANDROID_TOKEN_SIZE = 8
 ANDROID_WAL_HEADER_SIZE = 32
 ANDROID_WAL_FRAME_HEADER_SIZE = 24
 ANDROID_GPRO_PREFIXES = ('gpro_v1-6_', 'en_gpro_v1-6_')
+QUID_PATTERN = re.compile(r'u_[A-Za-z0-9_-]{22}')
+QUID_FULL_PATTERN = re.compile(r'u_[A-Za-z0-9_-]{22}\Z')
+IOS_DB_SUBPATHS = (
+    ('Documents', 'QQNT', 'DB', 'nt_db'),
+    ('QQNT', 'DB', 'nt_db'),
+    ('DB', 'nt_db'),
+    ('nt_db',),
+)
 
 
 @dataclass(frozen=True)
@@ -649,8 +668,18 @@ def _android_page1_is_valid(source_path, key):
             page = source.read(DATABASE_PAGE_SIZE)
         if len(page) != DATABASE_PAGE_SIZE:
             return False
-        plain_page = _decrypt_android_page(page, 1, key)
-        return plain_page[:16] == b'SQLite format 3\x00'
+        data = page[16:]
+        if len(data) < 48:
+            return False
+        decryptor = Cipher(algorithms.AES(key), modes.CBC(data[-48:-32])).decryptor()
+        decrypted = decryptor.update(data[:-48]) + decryptor.finalize()
+        if len(decrypted) < 8:
+            return False
+        if decrypted[0:2] != DATABASE_PAGE_SIZE.to_bytes(2, 'big'):
+            return False
+        if decrypted[2] not in (1, 2) or decrypted[3] not in (1, 2):
+            return False
+        return decrypted[5:8] == b'\x40\x20\x20'
     except Exception:
         return False
 
@@ -704,6 +733,9 @@ def find_android_quid_candidates(nt_db_dir, qq_hint=None):
             if not match:
                 continue
             quid = match.group(1)
+            if not QUID_FULL_PATTERN.fullmatch(quid):
+                # iOS 的 gpro 文件名是 gpro_v1-6_<QQ号>.db，不是 QUID
+                continue
             if quid not in candidates:
                 candidates.append(quid)
     return candidates, derived_qq
@@ -911,11 +943,12 @@ def decrypt_android_databases(
         failures.append(DecryptResult(
             False,
             'nt_msg.db',
-            '查找安卓 QUID',
-            '未从 files/uid 文件名 `<QQ号>###<QUID>` 或 nt_db 中的 gpro_v1-6 文件名找到 QUID，'
-            '且未提供 -android_uid / -android_key / -android_passphrase / -android_key_map',
+            '查找 QUID',
+            '未找到 QUID（Android: files/uid 或 gpro_v1-6_u_<QUID>.db；'
+            'iOS: accountInfo.data / currentInfo / plist；也可使用 -android_uid 手动指定），'
+            '且未提供 -android_key / -android_passphrase / -android_key_map',
         ))
-        logging.error('找不到安卓 QUID，且没有手动密钥参数，无法推导数据库密钥')
+        logging.error('找不到 QUID，且没有手动密钥参数，无法推导数据库密钥')
         return 0, 0, failures, selected_quid
 
     gpro_count = 0
@@ -1265,6 +1298,887 @@ def find_android_media_paths(nt_db_dir, qq):
     return pic_source_path, voice_source_paths
 
 
+def _ios_is_account_dir(path):
+    return path.is_dir() and (path / 'nt_msg.db').is_file()
+
+
+def _ios_account_dirs(nt_db_dir):
+    if not nt_db_dir.is_dir():
+        return []
+    result = []
+    try:
+        for child in sorted(nt_db_dir.iterdir()):
+            if child.is_dir() and (child / 'nt_msg.db').is_file():
+                result.append(child)
+    except OSError:
+        return []
+    return result
+
+
+def find_ios_appdomain_root(start_dir):
+    start = Path(start_dir)
+    nodes = [start, *start.parents]
+    for node in nodes:
+        if (
+            (node / 'Documents' / 'QQNT').is_dir()
+            or (
+                (node / 'Documents').is_dir()
+                and (node / 'Library').is_dir()
+            )
+            or (
+                node.name.startswith('AppDomain-')
+                and (node / 'Documents').is_dir()
+            )
+        ):
+            return node
+    if start.is_dir():
+        try:
+            for child in sorted(start.iterdir()):
+                if child.is_dir() and child.name.startswith('AppDomain-'):
+                    return child
+        except OSError:
+            pass
+    return None
+
+
+def looks_like_ios_path(path):
+    path = Path(path)
+    for node in [path, *path.parents]:
+        if node.name.startswith('AppDomain-'):
+            return True
+        if (node / 'Documents' / 'QQNT' / 'DB' / 'nt_db').is_dir():
+            return True
+    if path.is_dir():
+        try:
+            for child in path.iterdir():
+                if child.is_dir() and child.name.startswith('AppDomain-'):
+                    return True
+        except OSError:
+            pass
+    return False
+
+
+def resolve_ios_nt_db_dir(base_dir):
+    base = Path(base_dir)
+    appdomain_root = find_ios_appdomain_root(base)
+    if _ios_is_account_dir(base):
+        return base, appdomain_root
+    if _ios_account_dirs(base):
+        return base, appdomain_root
+    candidates = []
+
+    def add_candidate(candidate):
+        if candidate not in candidates:
+            candidates.append(candidate)
+
+    add_candidate(base)
+
+    if appdomain_root is not None:
+        add_candidate(appdomain_root / 'Documents' / 'QQNT' / 'DB' / 'nt_db')
+    for relative in IOS_DB_SUBPATHS:
+        add_candidate(base.joinpath(*relative))
+    if base.is_dir():
+        try:
+            for child in sorted(base.iterdir()):
+                if child.is_dir() and child.name.startswith('AppDomain-'):
+                    add_candidate(child / 'Documents' / 'QQNT' / 'DB' / 'nt_db')
+        except OSError:
+            pass
+
+    for candidate in candidates:
+        if _ios_is_account_dir(candidate):
+            return candidate, appdomain_root or find_ios_appdomain_root(candidate)
+        if _ios_account_dirs(candidate):
+            return candidate, appdomain_root or find_ios_appdomain_root(candidate)
+    return None, appdomain_root
+
+
+def _select_ios_account_dir(nt_db_dir, qq, quid_candidates):
+    accounts = _ios_account_dirs(nt_db_dir)
+    if len(accounts) == 1:
+        return accounts[0]
+    if not accounts:
+        if _ios_is_account_dir(nt_db_dir):
+            return nt_db_dir
+        return None
+    if qq:
+        target_names = {
+            f'gpro_v1-6_{qq}.db',
+            f'en_gpro_v1-6_{qq}.db',
+        }
+        matches = [
+            account for account in accounts
+            if any((account / name).is_file() for name in target_names)
+        ]
+        if matches:
+            if len(matches) > 1:
+                logging.warning(
+                    '多个 iOS 账号目录包含 gpro_v1-6_%s.db，使用第一个: %s',
+                    qq,
+                    matches[0],
+                )
+            return matches[0]
+    for account in accounts:
+        probe_path = account / 'nt_msg.db'
+        for quid in quid_candidates:
+            try:
+                key = derive_android_database_key(probe_path, quid)
+            except Exception:
+                continue
+            if _android_page1_is_valid(probe_path, key):
+                return account
+    return None
+
+
+def _scan_ios_quid_file(path, candidates):
+    try:
+        data = Path(path).read_bytes()
+    except OSError:
+        return
+    text = data.decode('latin-1', errors='ignore')
+    for match in QUID_PATTERN.finditer(text):
+        value = match.group(0)
+        if value not in candidates:
+            candidates.append(value)
+
+
+def find_ios_quid_candidates(nt_db_dir, appdomain_root, qq, manual_uid=None):
+    candidates = []
+    if appdomain_root is not None:
+        documents = appdomain_root / 'Documents'
+        qq_keys = [str(qq)] if qq else []
+        if not qq_keys and documents.is_dir():
+            try:
+                for entry in sorted(documents.iterdir()):
+                    if entry.is_dir() and entry.name.isdigit():
+                        qq_keys.append(entry.name)
+            except OSError:
+                pass
+        for qq_key in qq_keys:
+            _scan_ios_quid_file(
+                documents / qq_key / 'accountInfo.data',
+                candidates,
+            )
+            _scan_ios_quid_file(
+                documents / 'contents' / qq_key / 'OLSSimpleInfo' / 'currentInfo',
+                candidates,
+            )
+        _scan_ios_quid_file(
+            appdomain_root / 'Library' / 'Preferences' / 'com.tencent.mqq.plist',
+            candidates,
+        )
+    if manual_uid:
+        manual_value = str(manual_uid).strip()
+        if manual_value and manual_value not in candidates:
+            candidates.append(manual_value)
+    return candidates
+
+
+def find_ios_media_paths(nt_db_dir, appdomain_root, qq, extra_pic_sources=()):
+    pic_candidates = []
+    voice_paths = []
+
+    def add_pic(path):
+        path = Path(path)
+        if path not in pic_candidates:
+            pic_candidates.append(path)
+
+    documents = None
+    if appdomain_root is not None:
+        documents = appdomain_root / 'Documents'
+        if qq:
+            qq_dir = documents / str(qq)
+            add_pic(qq_dir / 'Image')
+            add_pic(qq_dir / 'image_thumbnail_flash')
+            audio = qq_dir / 'Audio'
+            if audio.is_dir() and audio not in voice_paths:
+                voice_paths.append(audio)
+        add_pic(documents / 'cache_url_image')
+    elif nt_db_dir is not None:
+        # 兼容目录结构不完整（缺少 AppDomain 根名）的情况
+        for ancestor in [nt_db_dir, *nt_db_dir.parents]:
+            candidate_docs = ancestor / 'Documents'
+            if candidate_docs.is_dir():
+                documents = candidate_docs
+                break
+        if documents is not None:
+            if qq:
+                qq_dir = documents / str(qq)
+                add_pic(qq_dir / 'Image')
+                add_pic(qq_dir / 'image_thumbnail_flash')
+                audio = qq_dir / 'Audio'
+                if audio.is_dir():
+                    voice_paths.append(audio)
+            add_pic(documents / 'cache_url_image')
+
+    if documents is not None and documents.is_dir() and not qq:
+        try:
+            for entry in sorted(documents.iterdir()):
+                if not entry.is_dir():
+                    continue
+                audio = entry / 'Audio'
+                if audio.is_dir() and audio not in voice_paths:
+                    voice_paths.append(audio)
+        except OSError:
+            pass
+
+    for extra in extra_pic_sources or []:
+        add_pic(Path(extra).expanduser())
+
+    return pic_candidates, voice_paths
+
+
+MOBILE_WALK_SKIP_DIRS = {
+    'oat', 'lib', 'code_cache', 'library', '.vfs', '.vfs_wxa',
+    'tencent', 'chatpic', 'chatvoice', 'audio', 'image', 'image_thumbnail_flash',
+    'customface', 'customfacethumb', 'emotiondownload', 'filerecv', 'shortvideo',
+    'cache', 'caches', '.cache', 'msf', 'qzone', 'qcircle', 'guildfeed',
+    'qqstory', 'uploader', 'ilinklog', 'app_database', 'app_database_tool',
+    'app_webview', 'app_webviewcache', 'app_tbs', 'app_tbs_64', 'app_storage',
+    'app_plugin_info', 'app_midaslib_0', 'app_midaslib_1', 'app_midasplugins',
+    'app_midasodex', 'app_dex', 'app_lib', 'app_libs', 'archive', 'archives',
+}
+MOBILE_MEDIA_WALK_SKIP_DIRS = (
+    MOBILE_WALK_SKIP_DIRS - {'tencent'}
+) | {'files', 'library', 'qqnt'}
+
+
+@dataclass
+class MobileTarget:
+    account_dir: Path
+    nt_db_dir: Path
+    platform_root: Path | None
+    kind: str
+    qq: str
+    quid_candidates: list
+
+
+def _list_nt_db_account_dirs(nt_db_dir):
+    if not nt_db_dir.is_dir():
+        return []
+    result = []
+    try:
+        for child in sorted(nt_db_dir.iterdir()):
+            if child.is_dir() and (child / 'nt_msg.db').is_file():
+                result.append(child)
+    except OSError:
+        pass
+    return result
+
+
+def _scan_mobile_layout_roots(base_dir, max_depth=12):
+    base = Path(base_dir)
+    nt_db_dirs = []
+    uid_dirs = []
+    seen_nt = set()
+    seen_uid = set()
+
+    def add_nt_db(path):
+        path = Path(path)
+        key = str(path).lower()
+        if key in seen_nt or not path.is_dir():
+            return
+        if _list_nt_db_account_dirs(path):
+            seen_nt.add(key)
+            nt_db_dirs.append(path)
+
+    def add_uid(path):
+        path = Path(path)
+        if path.is_dir():
+            key = str(path).lower()
+            if key not in seen_uid:
+                seen_uid.add(key)
+                uid_dirs.append(path)
+
+    if (base / 'nt_msg.db').is_file():
+        add_nt_db(base.parent)
+    if base.name == 'nt_db':
+        add_nt_db(base)
+    if base.name == 'uid' and base.parent.name == 'files':
+        add_uid(base)
+    if base.name == 'files':
+        add_uid(base / 'uid')
+    if (base / 'QQNT' / 'DB' / 'nt_db').is_dir():
+        add_nt_db(base / 'QQNT' / 'DB' / 'nt_db')
+    if (base / 'DB' / 'nt_db').is_dir():
+        add_nt_db(base / 'DB' / 'nt_db')
+
+    base_depth = len(base.parts)
+    for directory, dirnames, _ in os.walk(base, onerror=lambda error: None):
+        current = Path(directory)
+        depth = len(current.parts) - base_depth
+        if depth > max_depth:
+            dirnames[:] = []
+            continue
+        name = current.name
+        if name == 'nt_db':
+            add_nt_db(current)
+            dirnames[:] = []
+            continue
+        if name == 'files':
+            add_uid(current / 'uid')
+            dirnames[:] = []
+            continue
+        if name == 'uid' and current.parent.name == 'files':
+            add_uid(current)
+            dirnames[:] = []
+            continue
+        if name == 'Documents':
+            add_nt_db(current / 'QQNT' / 'DB' / 'nt_db')
+            dirnames[:] = []
+            continue
+        pruned = []
+        for dirname in dirnames:
+            lower = dirname.lower()
+            if lower in MOBILE_WALK_SKIP_DIRS:
+                continue
+            if dirname.startswith('app_') or dirname.startswith('.vfs'):
+                continue
+            pruned.append(dirname)
+        dirnames[:] = pruned
+    return nt_db_dirs, uid_dirs
+
+
+def _detect_mobile_nt_db_kind(nt_db_dir):
+    for node in [nt_db_dir, *nt_db_dir.parents]:
+        if node.name.startswith('AppDomain-'):
+            return 'ios'
+    parts = {part.lower() for part in nt_db_dir.parts}
+    if 'documents' in parts and 'qqnt' in parts:
+        return 'ios'
+    try:
+        for account in _list_nt_db_account_dirs(nt_db_dir):
+            for gpro in account.glob('gpro_v1-6_*.db'):
+                match = re.match(r'^(?:en_)?gpro_v1-6_(.+?)\.db$', gpro.name)
+                if not match:
+                    continue
+                token = match.group(1)
+                if QUID_FULL_PATTERN.fullmatch(token):
+                    return 'android'
+                if token.isdigit():
+                    return 'ios'
+    except OSError:
+        pass
+    if nt_db_dir.parent.name == 'databases':
+        return 'android'
+    if nt_db_dir.parent.name.lower() == 'db':
+        return 'ios'
+    return 'unknown'
+
+
+def _find_android_package_root_for_nt_db(nt_db_dir):
+    for node in [nt_db_dir, *nt_db_dir.parents]:
+        if (node / 'files' / 'uid').is_dir():
+            return node
+    if nt_db_dir.parent.name == 'databases':
+        return nt_db_dir.parents[1]
+    return None
+
+
+def _find_ios_app_root_for_nt_db(nt_db_dir):
+    for node in [nt_db_dir, *nt_db_dir.parents]:
+        if node.name.startswith('AppDomain-'):
+            return node
+        if (
+            (node / 'Documents' / 'QQNT').is_dir()
+            or ((node / 'Documents').is_dir() and (node / 'Library').is_dir())
+        ):
+            return node
+    for node in [nt_db_dir, *nt_db_dir.parents]:
+        if node.name == 'Documents':
+            return node.parent
+    return None
+
+
+def _read_uid_entries(uid_dirs):
+    entries = []
+    for uid_dir in uid_dirs:
+        try:
+            for entry in sorted(uid_dir.iterdir()):
+                if '###' not in entry.name:
+                    continue
+                qq_part, quid = entry.name.split('###', 1)
+                qq_part = qq_part.strip()
+                quid = quid.strip()
+                if quid:
+                    entries.append((qq_part, quid, uid_dir))
+        except OSError as error:
+            logging.warning('读取 files/uid 目录失败 %s: %s', uid_dir, error)
+    return entries
+
+
+def _ios_quid_candidates_for_target(app_root, qq, manual_uid=None):
+    candidates = []
+    if manual_uid:
+        value = str(manual_uid).strip()
+        if value and value not in candidates:
+            candidates.append(value)
+    docs = None
+    if app_root is not None:
+        docs = app_root / 'Documents'
+        if not docs.is_dir() and app_root.name == 'Documents':
+            docs = app_root
+    if docs is not None and docs.is_dir():
+        qq_keys = [str(qq)] if qq else []
+        if not qq_keys:
+            try:
+                qq_keys = sorted(
+                    entry.name
+                    for entry in docs.iterdir()
+                    if entry.is_dir() and entry.name.isdigit()
+                )
+            except OSError:
+                qq_keys = []
+        for qq_key in qq_keys:
+            _scan_ios_quid_file(
+                docs / qq_key / 'accountInfo.data',
+                candidates,
+            )
+            _scan_ios_quid_file(
+                docs / 'contents' / qq_key / 'OLSSimpleInfo' / 'currentInfo',
+                candidates,
+            )
+        if app_root is not None:
+            _scan_ios_quid_file(
+                app_root / 'Library' / 'Preferences' / 'com.tencent.mqq.plist',
+                candidates,
+            )
+    return candidates
+
+
+def _android_quid_candidates_for_target(account_dir, package_root, qq, uid_entries, manual_uid=None):
+    candidates = []
+
+    def add(value):
+        value = str(value).strip()
+        if value and value not in candidates:
+            candidates.append(value)
+
+    if manual_uid:
+        add(manual_uid)
+
+    def same_package(uid_dir):
+        if package_root is None:
+            return True
+        try:
+            return (
+                uid_dir == package_root / 'files' / 'uid'
+                or package_root in uid_dir.parents
+            )
+        except Exception:
+            return True
+
+    if qq is not None:
+        for qq_part, quid, uid_dir in uid_entries:
+            if str(qq_part) == str(qq) and same_package(uid_dir):
+                add(quid)
+        for qq_part, quid, uid_dir in uid_entries:
+            if str(qq_part) == str(qq):
+                add(quid)
+    for _, quid, _ in uid_entries:
+        add(quid)
+
+    if account_dir.is_dir():
+        try:
+            for gpro in sorted(account_dir.glob('*.db')):
+                match = re.match(r'^(?:en_)?gpro_v1-6_(.+?)\.db$', gpro.name)
+                if not match:
+                    continue
+                token = match.group(1)
+                if QUID_FULL_PATTERN.fullmatch(token):
+                    add(token)
+        except OSError:
+            pass
+    return candidates
+
+
+def _account_has_quid(account_dir, quid):
+    if not quid:
+        return False
+    try:
+        for gpro in account_dir.glob('gpro_v1-6_*.db'):
+            if f'_{quid}.db' in gpro.name:
+                return True
+    except OSError:
+        pass
+    probe = account_dir / 'nt_msg.db'
+    if probe.is_file():
+        try:
+            key = derive_android_database_key(probe, quid)
+        except Exception:
+            return False
+        return _android_page1_is_valid(probe, key)
+    return False
+
+
+def _ios_account_qq_numbers(account_dir):
+    result = []
+    try:
+        for gpro in account_dir.glob('gpro_v1-6_*.db'):
+            match = re.match(r'^(?:en_)?gpro_v1-6_(\d+)\.db$', gpro.name)
+            if match and match.group(1) not in result:
+                result.append(match.group(1))
+    except OSError:
+        pass
+    return result
+
+
+def _collect_ios_qq_quid_maps(app_roots):
+    qq_map = {}
+    global_quids = []
+    seen_docs = set()
+
+    def add_quid(bucket, value):
+        if value and value not in bucket:
+            bucket.append(value)
+
+    for root in app_roots:
+        if root is None:
+            continue
+        docs = root / 'Documents'
+        if not docs.is_dir() and root.name == 'Documents':
+            docs = root
+        if not docs.is_dir():
+            continue
+        docs_key = str(docs).lower()
+        if docs_key in seen_docs:
+            continue
+        seen_docs.add(docs_key)
+
+        try:
+            entries = sorted(docs.iterdir())
+        except OSError:
+            entries = []
+        for entry in entries:
+            if not (entry.is_dir() and entry.name.isdigit()):
+                continue
+            quids = []
+            _scan_ios_quid_file(entry / 'accountInfo.data', quids)
+            bucket = qq_map.setdefault(entry.name, [])
+            for quid in quids:
+                add_quid(bucket, quid)
+
+        contents = docs / 'contents'
+        if contents.is_dir():
+            try:
+                content_entries = sorted(contents.iterdir())
+            except OSError:
+                content_entries = []
+            for entry in content_entries:
+                if not (entry.is_dir() and entry.name.isdigit()):
+                    continue
+                quids = []
+                _scan_ios_quid_file(
+                    entry / 'OLSSimpleInfo' / 'currentInfo',
+                    quids,
+                )
+                bucket = qq_map.setdefault(entry.name, [])
+                for quid in quids:
+                    add_quid(bucket, quid)
+
+        if root is not None:
+            plist_quids = []
+            _scan_ios_quid_file(
+                root / 'Library' / 'Preferences' / 'com.tencent.mqq.plist',
+                plist_quids,
+            )
+            for quid in plist_quids:
+                add_quid(global_quids, quid)
+
+    return qq_map, global_quids
+
+
+def _probe_mobile_account_quids(account_dir, kind, candidate_quids, cache):
+    known = []
+
+    def add(value):
+        if value and value not in known:
+            known.append(value)
+
+    if kind == 'android' and account_dir.is_dir():
+        try:
+            for gpro in sorted(account_dir.glob('*.db')):
+                match = re.match(r'^(?:en_)?gpro_v1-6_(.+?)\.db$', gpro.name)
+                if match and QUID_FULL_PATTERN.fullmatch(match.group(1)):
+                    add(match.group(1))
+        except OSError:
+            pass
+
+    for quid in candidate_quids:
+        if not quid:
+            continue
+        cache_key = (str(account_dir).lower(), quid)
+        if cache_key not in cache:
+            cache[cache_key] = _account_has_quid(account_dir, quid)
+        if cache[cache_key]:
+            add(quid)
+    return known
+
+
+def resolve_mobile_export_target(base_dir, qq, manual_uid=None, prefer_kind=None):
+    base = Path(base_dir)
+    nt_db_dirs, uid_dirs = _scan_mobile_layout_roots(base)
+    uid_entries = _read_uid_entries(uid_dirs)
+    info = {
+        'base': base,
+        'nt_db_dirs': nt_db_dirs,
+        'uid_dirs': uid_dirs,
+        'uid_entries': uid_entries,
+        'candidates': [],
+    }
+    if not nt_db_dirs:
+        return None, info
+
+    prepared = []
+    for nt_db_dir in sorted(nt_db_dirs, key=lambda path: str(path).lower()):
+        detected = _detect_mobile_nt_db_kind(nt_db_dir)
+        kind = detected if detected in ('android', 'ios') else (prefer_kind or 'android')
+        if prefer_kind and kind != prefer_kind:
+            prepared.append((nt_db_dir, kind, False))
+            continue
+        prepared.append((nt_db_dir, kind, True))
+    preferred = [item for item in prepared if item[2]]
+    if prefer_kind and preferred:
+        prepared = preferred
+    elif prefer_kind:
+        logging.warning(
+            '???? -%s ?????????????????????',
+            prefer_kind,
+        )
+
+    ios_app_roots = []
+    for nt_db_dir, kind, _ in prepared:
+        if kind != 'ios':
+            continue
+        root = _find_ios_app_root_for_nt_db(nt_db_dir)
+        if root is not None and all(str(root).lower() != str(existing).lower() for existing in ios_app_roots):
+            ios_app_roots.append(root)
+    ios_qq_map, ios_global_quids = _collect_ios_qq_quid_maps(ios_app_roots)
+
+    qq_quid_map = {}
+
+    def add_qq_quid(qq_value, quid):
+        if not qq_value or not quid:
+            return
+        bucket = qq_quid_map.setdefault(str(qq_value), [])
+        if quid not in bucket:
+            bucket.append(quid)
+
+    for qq_part, quid, _ in uid_entries:
+        add_qq_quid(qq_part, quid)
+    for qq_value, quids in ios_qq_map.items():
+        for quid in quids:
+            add_qq_quid(qq_value, quid)
+
+    all_quids = []
+
+    def add_global(quid):
+        if quid and quid not in all_quids:
+            all_quids.append(quid)
+
+    if manual_uid:
+        add_global(manual_uid)
+    for quids in qq_quid_map.values():
+        for quid in quids:
+            add_global(quid)
+    for quid in ios_global_quids:
+        add_global(quid)
+
+    probe_cache = {}
+    accounts = []
+    qq_str = str(qq) if qq is not None else ''
+    for nt_db_dir, kind, _ in prepared:
+        account_dirs = _list_nt_db_account_dirs(nt_db_dir)
+        for account_dir in account_dirs:
+            platform_root = (
+                _find_ios_app_root_for_nt_db(nt_db_dir)
+                if kind == 'ios'
+                else _find_android_package_root_for_nt_db(nt_db_dir)
+            )
+            if kind == 'ios':
+                seed_qq_numbers = _ios_account_qq_numbers(account_dir)
+                seed_candidates = _ios_quid_candidates_for_target(
+                    platform_root,
+                    qq,
+                    manual_uid or None,
+                )
+            else:
+                seed_qq_numbers = []
+                seed_candidates = _android_quid_candidates_for_target(
+                    account_dir,
+                    platform_root,
+                    qq,
+                    uid_entries,
+                    manual_uid or None,
+                )
+
+            probe_candidates = []
+            for quid in list(seed_candidates) + list(all_quids):
+                if quid and quid not in probe_candidates:
+                    probe_candidates.append(quid)
+            account_quids = _probe_mobile_account_quids(
+                account_dir,
+                kind,
+                probe_candidates,
+                probe_cache,
+            )
+
+            account_qqs = set(seed_qq_numbers)
+            for qq_value, quids in qq_quid_map.items():
+                if any(quid in account_quids for quid in quids):
+                    account_qqs.add(str(qq_value))
+
+            ordered_quids = []
+            if account_quids:
+                source_quids = account_quids
+            else:
+                source_quids = seed_candidates + probe_candidates
+            for quid in source_quids:
+                if quid and quid not in ordered_quids:
+                    ordered_quids.append(quid)
+            if manual_uid and manual_uid not in ordered_quids:
+                ordered_quids.insert(0, manual_uid)
+
+            target = MobileTarget(
+                account_dir=account_dir,
+                nt_db_dir=nt_db_dir,
+                platform_root=platform_root,
+                kind=kind,
+                qq=qq_str,
+                quid_candidates=ordered_quids,
+            )
+            accounts.append((target, sorted(account_qqs), account_quids))
+
+    for target, qq_numbers, account_quids in accounts:
+        info['candidates'].append({
+            'account_dir': target.account_dir,
+            'kind': target.kind,
+            'platform_root': target.platform_root,
+            'qq_numbers': qq_numbers,
+            'quid_candidates': target.quid_candidates,
+            'account_quids': account_quids,
+        })
+
+    if not accounts:
+        return None, info
+
+    def account_mtime(entry):
+        try:
+            return (entry[0].account_dir / 'nt_msg.db').stat().st_mtime
+        except OSError:
+            return 0.0
+
+    selected = []
+    if manual_uid:
+        for entry in accounts:
+            target, _, account_quids = entry
+            if manual_uid in account_quids:
+                selected.append(entry)
+
+    if not selected and qq_str:
+        for entry in accounts:
+            target, qq_numbers, _ = entry
+            if qq_str in qq_numbers:
+                selected.append(entry)
+
+    if not selected and not qq_str and len(accounts) == 1:
+        selected = accounts[:1]
+
+    if len(selected) > 1:
+        selected = sorted(selected, key=account_mtime, reverse=True)
+        logging.warning(
+            'QQ %s ??????????????????? nt_msg.db: %s???: %s?',
+            qq_str or manual_uid or '??',
+            selected[0][0].account_dir,
+            ', '.join(str(item[0].account_dir) for item in selected[1:]),
+        )
+        selected = selected[:1]
+    elif len(selected) == 1:
+        target, qq_numbers, account_quids = selected[0]
+        logging.info(
+            '??????: -qq=%s?????=%s?QQ=%s?QUID=%s',
+            qq_str,
+            target.account_dir,
+            ', '.join(qq_numbers) or '??',
+            ', '.join(account_quids) or '??',
+        )
+
+    if selected:
+        return selected[0][0], info
+
+    # ????????????????????????????
+    if len(accounts) == 1:
+        target, qq_numbers, account_quids = accounts[0]
+        logging.warning(
+            '??? QQ %s ????????????????????: %s????? QQ=%s?QUID=%s?',
+            qq_str,
+            target.account_dir,
+            ', '.join(qq_numbers) or '??',
+            ', '.join(account_quids) or '??',
+        )
+        return target, info
+    return None, info
+
+
+def _walk_mobile_media_dirs(base_dir, qq, max_depth=10):
+    base = Path(base_dir)
+    chatpic_dirs = []
+    ptt_dirs = []
+    ios_pic_dirs = []
+    ios_audio_dirs = []
+    seen = set()
+
+    def add(bucket, path):
+        path = Path(path)
+        key = str(path).lower()
+        if path.is_dir() and key not in seen:
+            seen.add(key)
+            bucket.append(path)
+
+    base_depth = len(base.parts)
+    for directory, dirnames, _ in os.walk(base, onerror=lambda error: None):
+        current = Path(directory)
+        depth = len(current.parts) - base_depth
+        if depth > max_depth:
+            dirnames[:] = []
+            continue
+        name = current.name
+        if name == 'MobileQQ':
+            add(chatpic_dirs, current / 'chatpic')
+            if qq:
+                add(ptt_dirs, current / str(qq) / 'ptt')
+            else:
+                try:
+                    for ptt in sorted(current.glob('*/ptt')):
+                        add(ptt_dirs, ptt)
+                except OSError:
+                    pass
+            dirnames[:] = []
+            continue
+        if name == 'Tencent':
+            dirnames[:] = [dirname for dirname in dirnames if dirname == 'MobileQQ']
+            continue
+        if name == 'Documents':
+            if qq:
+                qq_dir = current / str(qq)
+                add(ios_pic_dirs, qq_dir / 'Image')
+                add(ios_pic_dirs, qq_dir / 'image_thumbnail_flash')
+                add(ios_audio_dirs, qq_dir / 'Audio')
+            add(ios_pic_dirs, current / 'cache_url_image')
+            dirnames[:] = []
+            continue
+        pruned = []
+        for dirname in dirnames:
+            lower = dirname.lower()
+            if lower in MOBILE_MEDIA_WALK_SKIP_DIRS:
+                continue
+            if dirname.startswith('app_') or dirname.startswith('.vfs'):
+                continue
+            pruned.append(dirname)
+        dirnames[:] = pruned
+    return chatpic_dirs, ptt_dirs, ios_pic_dirs, ios_audio_dirs
+
+
 def run_qq_dump(
     cmd,
     pid,
@@ -1438,8 +2352,13 @@ def find_qq_main_pids():
 
 def main():
     parser = argparse.ArgumentParser(description='自动运行导出流程')
-    parser.add_argument('-qq', help='QQ号（桌面流程与 Android 模式均必填；Android 用于命名和媒体路径）')
-    parser.add_argument('-lock_db_dir', help='原始数据库路径（桌面流程必填；Android 模式指定安卓数据库目录；支持 E:\\path 或 E:/path）')
+    parser.add_argument('-qq', help='QQ号（桌面流程、Android/iOS 模式均必填；Android/iOS 用于命名和媒体路径）')
+    parser.add_argument(
+        '-lock_db_dir',
+        help='原始数据库路径（桌面流程必填；Android/iOS 模式传入任意上级目录，'
+             '程序会递归查找 nt_db 与 files/uid / accountInfo.data 并根据 -qq 选择账号；'
+             '支持 E:\\path 或 E:/path）',
+    )
     parser.add_argument(
         '-android',
         '--android',
@@ -1449,6 +2368,21 @@ def main():
         default=None,
         metavar='NT_DB_DIR',
         help='启用 Android 本地导出；需配合 -qq 与 -lock_db_dir（兼容旧用法：也可在此直接给出 nt_db 目录）；不调用 adb',
+    )
+    parser.add_argument(
+        '-ios',
+        '--ios',
+        dest='ios',
+        action='store_true',
+        help='启用 iOS 本地导出（iOS QQ 同为 NTQQ；也可自动识别 AppDomain-com.tencent.mqq / Documents\\QQNT\\DB\\nt_db）',
+    )
+    parser.add_argument(
+        '--ios-pic-source',
+        '-ios_pic_source',
+        dest='ios_pic_sources',
+        action='append',
+        default=None,
+        help='iOS 图片缓存源目录（可多次指定，例如 AppGroup / Library\\Caches 中的图片缓存目录）',
     )
     parser.add_argument(
         '-android_uid',
@@ -1538,6 +2472,16 @@ def main():
         parser.error('-noc2c 和 -nogroup 不能同时使用')
 
     android_mode = args.android is not None
+    detected_ios = (
+        not android_mode
+        and bool(args.lock_db_dir)
+        and looks_like_ios_path(Path(args.lock_db_dir))
+    )
+    ios_mode = bool(args.ios or detected_ios)
+    if android_mode and ios_mode:
+        parser.error('-android 与 -ios 不能同时使用')
+    if args.ios_pic_sources and not (android_mode or ios_mode):
+        parser.error('--ios-pic-source 只能与 -ios 一起使用')
     android_manual_given = any((
         args.android_uid,
         args.android_token,
@@ -1545,12 +2489,13 @@ def main():
         args.android_passphrase,
         args.android_key_maps,
     ))
-    if android_manual_given and not android_mode:
-        parser.error('安卓手动密钥参数只能与 -android 一起使用')
+    if android_manual_given and not (android_mode or ios_mode):
+        parser.error('安卓/iOS 手动密钥参数只能与 -android 或 -ios 一起使用')
 
-    if android_mode:
+    pic_source_paths = []
+    if android_mode or ios_mode:
         if not args.qq:
-            parser.error('Android 模式需要 -qq 指定 QQ 号')
+            parser.error('Android/iOS 模式需要 -qq 指定 QQ 号')
         qq = str(args.qq)
         if args.lock_db_dir:
             raw_android_dir = Path(args.lock_db_dir)
@@ -1562,53 +2507,86 @@ def main():
         elif args.android:
             raw_android_dir = Path(args.android)
         else:
-            parser.error('Android 模式需要 -lock_db_dir 指定安卓数据库目录')
+            parser.error(
+                'Android/iOS 模式需要 -lock_db_dir 指定数据目录（会递归查找 nt_db 与 QUID）'
+            )
         if not raw_android_dir.is_dir():
-            logging.error('Android 数据库目录不存在或不可访问: %s', raw_android_dir)
+            logging.error('移动端数据目录不存在或不可访问: %s', raw_android_dir)
             raise SystemExit(2)
         manual_uid = (args.android_uid or '').strip()
-        android_dir = resolve_android_database_dir(
+        prefer_kind = 'ios' if ios_mode else 'android'
+        target, target_info = resolve_mobile_export_target(
             raw_android_dir,
             qq,
             manual_uid or None,
+            prefer_kind,
         )
-        if android_dir is None:
-            part_file = raw_android_dir / 'qq_android_full.tar.part'
-            tar_file = raw_android_dir / 'qq_android_full.tar'
-            if part_file.is_file():
+        if target is None:
+            if not target_info['nt_db_dirs']:
+                if not ios_mode:
+                    part_file = raw_android_dir / 'qq_android_full.tar.part'
+                    tar_file = raw_android_dir / 'qq_android_full.tar'
+                    if part_file.is_file():
+                        logging.error(
+                            '检测到未完成的 Android 提取断点 %s，但尚未解出数据库目录；'
+                            '请先重新运行 python android_extract.py -o "%s" 完成提取',
+                            part_file,
+                            raw_android_dir,
+                        )
+                    elif tar_file.is_file():
+                        logging.error(
+                            '检测到完整的 tar 归档 %s，但尚未解出数据库目录；'
+                            '请先运行 python android_extract.py -o "%s" 解出文件',
+                            tar_file,
+                            raw_android_dir,
+                        )
                 logging.error(
-                    '检测到未完成的 Android 提取断点 %s，但尚未解出数据库目录；'
-                    '请先重新运行 python android_extract.py -o "%s" 完成提取',
-                    part_file,
+                    '未在 %s 下递归找到移动端数据库目录：需要 Android 的 '
+                    'databases\\nt_db\\nt_qq_<hash>\\nt_msg.db 或 iOS 的 '
+                    'Documents\\QQNT\\DB\\nt_db\\nt_qq_<hash>\\nt_msg.db',
                     raw_android_dir,
                 )
-            elif tar_file.is_file():
+            else:
                 logging.error(
-                    '检测到完整的 tar 归档 %s，但尚未解出数据库目录；'
-                    '请先运行 python android_extract.py -o "%s" 解出文件',
-                    tar_file,
+                    '在 %s 下找到移动端数据库目录，但无法根据 -qq %s 确定要导出的账号。',
                     raw_android_dir,
+                    qq,
                 )
-            logging.error(
-                '未在 %s 中找到可用的安卓数据库目录（需要 nt_msg.db，'
-                '或 nt_db/nt_qq_*/nt_msg.db，或 extracted/data/data/.../databases/nt_db）',
-                raw_android_dir,
-            )
-            logging.error(
-                '如果存在多个 nt_qq_* 账号目录，可用 -android_uid 指定 QUID，'
-                '或直接把 -lock_db_dir 指向具体的 nt_qq_* 目录'
-            )
+                for candidate in target_info['candidates']:
+                    logging.error(
+                        '  账号目录: %s；平台: %s；QQ: %s；已确认 QUID: %s',
+                        candidate['account_dir'],
+                        candidate['kind'],
+                        ', '.join(candidate['qq_numbers']) or '未知',
+                        ', '.join(candidate.get('account_quids') or candidate['quid_candidates']) or '未知',
+                    )
+                logging.error(
+                    '请确认 -qq 是否正确，或在缺失 QUID 材料时使用 -android_uid 手动指定 QUID'
+                )
             raise SystemExit(2)
-        if android_dir != raw_android_dir:
-            logging.info('已自动识别安卓数据库目录: %s', android_dir)
-        logging.info('Android 本地导出模式: nt_db=%s', android_dir)
 
-        if manual_uid:
-            quid_candidates = [manual_uid]
+        android_dir = target.account_dir
+        platform_kind = target.kind
+        ios_mode = platform_kind == 'ios'
+        ios_appdomain_root = target.platform_root if ios_mode else None
+        if android_dir != raw_android_dir:
+            logging.info('已自动识别 %s 数据库目录: %s', platform_kind, android_dir)
+        logging.info(
+            '%s 本地导出模式: QQ=%s，账号目录=%s',
+            platform_kind,
+            qq,
+            android_dir,
+        )
+        if ios_appdomain_root is not None:
+            logging.info('iOS AppDomain 根目录: %s', ios_appdomain_root)
+        elif target.nt_db_dir != android_dir:
+            logging.info('数据库 nt_db 目录: %s', target.nt_db_dir)
+
+        quid_candidates = target.quid_candidates
+        if not quid_candidates:
+            logging.warning('未找到 QUID 候选；可使用 -android_uid 手动指定')
         else:
-            quid_candidates, _derived_qq = find_android_quid_candidates(android_dir, qq)
-            if not quid_candidates:
-                logging.warning('未在 files/uid 或 gpro 文件名中找到 QUID 候选；可使用 -android_uid 手动指定')
+            logging.info('QUID 候选: %s', ', '.join(quid_candidates))
 
         manual_token = None
         if args.android_token:
@@ -1669,7 +2647,8 @@ def main():
             key_map=key_map,
         )
         logging.info(
-            'Android 数据库解密结束: %d/%d 个数据库成功，%d 个失败',
+            '%s 数据库解密结束: %d/%d 个数据库成功，%d 个失败',
+            'iOS' if ios_mode else 'Android',
             succeeded,
             total,
             len(failures),
@@ -1686,20 +2665,86 @@ def main():
         nt_msg_path = dump_output_dir / 'nt_msg.db'
         nt_files = [nt_msg_path] if is_valid_plain_database(nt_msg_path) else []
         if not nt_files:
-            logging.error('Android 数据库解密失败：未生成通过 SQLite 校验的 nt_msg.db')
+            logging.error(
+                '%s 数据库解密失败：未生成通过 SQLite 校验的 nt_msg.db',
+                'iOS' if ios_mode else 'Android',
+            )
             raise SystemExit(4)
-        pic_source_path, voice_source_paths = find_android_media_paths(android_dir, qq)
-        logging.info('Android 解密数据库目录: %s', dump_output_dir)
-        logging.info('Android 图片源目录: %s', pic_source_path)
-        if voice_source_paths:
-            logging.info('Android 语音源目录: %s', ', '.join(map(str, voice_source_paths)))
+
+        discovered_chatpic, discovered_ptt, discovered_ios_pic, discovered_ios_audio = (
+            _walk_mobile_media_dirs(raw_android_dir, qq)
+        )
+        if ios_mode:
+            pic_source_paths, voice_source_paths = find_ios_media_paths(
+                android_dir,
+                ios_appdomain_root,
+                qq,
+                args.ios_pic_sources or (),
+            )
+            for path in discovered_ios_pic:
+                if path not in pic_source_paths:
+                    pic_source_paths.append(path)
+            for path in discovered_ios_audio:
+                if path not in voice_source_paths:
+                    voice_source_paths.append(path)
+            if pic_source_paths:
+                pic_source_path = next(
+                    (path for path in pic_source_paths if path.is_dir()),
+                    pic_source_paths[0],
+                )
+            else:
+                fallback_docs = (
+                    ios_appdomain_root / 'Documents'
+                    if ios_appdomain_root is not None else android_dir
+                )
+                pic_source_path = fallback_docs / str(qq) / 'Image'
+                pic_source_paths = [pic_source_path]
+            logging.info('iOS 解密数据库目录: %s', dump_output_dir)
+            logging.info(
+                'iOS 图片源候选目录: %s',
+                ', '.join(map(str, pic_source_paths)),
+            )
+            existing_pic_sources = [path for path in pic_source_paths if path.is_dir()]
+            if existing_pic_sources:
+                logging.info(
+                    'iOS 已存在的图片源目录: %s',
+                    ', '.join(map(str, existing_pic_sources)),
+                )
+            else:
+                logging.warning(
+                    '未找到 iOS 图片缓存目录；如需导出图片，可用 --ios-pic-source 指定 '
+                    'AppGroup/Caches 等图片缓存目录'
+                )
+            if voice_source_paths:
+                logging.info(
+                    'iOS 语音源目录: %s',
+                    ', '.join(map(str, voice_source_paths)),
+                )
+            else:
+                logging.warning('未找到 iOS 语音源目录（Documents\\<QQ号>\\Audio）')
         else:
-            logging.warning('未找到 Android 语音源目录（Tencent/MobileQQ/<QQ号>/ptt）')
+            pic_source_path, voice_source_paths = find_android_media_paths(android_dir, qq)
+            all_chatpic = discovered_chatpic + [pic_source_path]
+            pic_source_paths = []
+            for path in all_chatpic:
+                if path not in pic_source_paths:
+                    pic_source_paths.append(path)
+            existing_chatpic = [path for path in pic_source_paths if path.is_dir()]
+            pic_source_path = existing_chatpic[0] if existing_chatpic else pic_source_paths[0]
+            for path in discovered_ptt:
+                if path not in voice_source_paths:
+                    voice_source_paths.append(path)
+            logging.info('Android 解密数据库目录: %s', dump_output_dir)
+            logging.info('Android 图片源目录: %s', ', '.join(map(str, pic_source_paths)))
+            if voice_source_paths:
+                logging.info('Android 语音源目录: %s', ', '.join(map(str, voice_source_paths)))
+            else:
+                logging.warning('未找到 Android 语音源目录（Tencent/MobileQQ/<QQ号>/ptt）')
     else:
         if not args.qq:
-            parser.error('桌面流程需要 -qq；Android 本地导出请使用 -android -qq ... -lock_db_dir ...')
+            parser.error('桌面流程需要 -qq；Android/iOS 本地导出请使用 -android / -ios')
         if not args.lock_db_dir:
-            parser.error('桌面流程需要 -lock_db_dir；Android 本地导出请使用 -android -qq ... -lock_db_dir ...')
+            parser.error('桌面流程需要 -lock_db_dir；Android/iOS 本地导出请使用 -android / -ios')
         qq = args.qq
         lock_db_dir = Path(args.lock_db_dir)
         if not lock_db_dir.is_dir():
@@ -1894,8 +2939,9 @@ def main():
     if not args.nomedia:
         pic_path.mkdir(parents=True, exist_ok=True)
     voice_path = output_dir / 'chatvoice'
-    if not android_mode:
+    if not android_mode and not ios_mode:
         pic_source_path = lock_db_dir.parent / 'nt_data' / 'Pic'
+        pic_source_paths = [pic_source_path]
         voice_source_paths = [
             lock_db_dir.parent / 'nt_data' / 'Ptt',
             lock_db_dir.parents[1] / 'Audio',
@@ -1911,6 +2957,11 @@ def main():
     toml_lines.append('# chatpic目录路径')
     toml_lines.append(f'pic_path = "{escape_toml_path(pic_path)}"')
     toml_lines.append(f'pic_source_path = "{escape_toml_path(pic_source_path)}"')
+    if (android_mode or ios_mode) and pic_source_paths:
+        pic_sources = ','.join(
+            f'"{escape_toml_path(path)}"' for path in pic_source_paths
+        )
+        toml_lines.append(f'pic_source_paths = [{pic_sources}]')
     toml_lines.append(f'voice_path = "{escape_toml_path(voice_path)}"')
     voice_sources = ','.join(f'"{escape_toml_path(path)}"' for path in voice_source_paths)
     toml_lines.append(f'voice_source_paths = [{voice_sources}]')

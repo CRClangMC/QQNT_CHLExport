@@ -14,6 +14,7 @@ from emojis import emojis
 
 pic_path = ""
 pic_source_path = ""
+pic_source_paths = ()
 voice_path = ""
 voice_source_paths = ()
 output_root = None
@@ -142,10 +143,13 @@ def _detect_image_extension(path):
 
 
 def _image_file_extension(path):
+    detected = _detect_image_extension(path)
+    if detected:
+        return detected
     suffix = Path(path).suffix.lower()
     if suffix:
         return suffix
-    return _detect_image_extension(path) or ".bin"
+    return ".bin"
 
 
 class BaseText:
@@ -181,10 +185,16 @@ class BaseImage:
                 )
 
         md5_candidates = self._get_md5_candidates(element)
+        source_paths = tuple(Path(path) for path in pic_source_paths)
+        if not source_paths:
+            fallback_source = (
+                Path(pic_source_path) if pic_source_path else Path(pic_path)
+            )
+            source_paths = (fallback_source,)
         self.cache_path = self._get_cache_path(
             element.original,
             tuple(md5_candidates),
-            Path(pic_source_path) if pic_source_path else Path(pic_path),
+            source_paths,
             Path(pic_path),
         )
         if export_media:
@@ -195,22 +205,25 @@ class BaseImage:
 
     @staticmethod
     @lru_cache(maxsize=4096)
-    def _get_cache_path(original, md5_candidates, source_path, output_path):
-        for md5_value in md5_candidates:
-            # QQ's legacy cache path is deterministic, so check it before
-            # building an index of the entire media cache.
-            folder = "chatimg" if original else "chatraw"
-            legacy_path = _legacy_image_cache_path(source_path, folder, md5_value)
-            if legacy_path.is_file() and legacy_path.stat().st_size:
-                destination = output_path / f"{legacy_path.name}{_image_file_extension(legacy_path)}"
-                _copy_media_file(legacy_path, destination)
-                return destination
+    def _get_cache_path(original, md5_candidates, source_paths, output_path):
+        for source_path in source_paths:
+            if not source_path.is_dir():
+                continue
+            for md5_value in md5_candidates:
+                # QQ's legacy cache path is deterministic, so check it before
+                # building an index of the entire media cache.
+                folder = "chatimg" if original else "chatraw"
+                legacy_path = _legacy_image_cache_path(source_path, folder, md5_value)
+                if legacy_path.is_file() and legacy_path.stat().st_size:
+                    destination = output_path / f"{legacy_path.name}{_image_file_extension(legacy_path)}"
+                    _copy_media_file(legacy_path, destination)
+                    return destination
 
-            cached_file = BaseImage._find_modern_cache_file(source_path, md5_value)
-            if cached_file:
-                destination = output_path / f"{md5_value}{_image_file_extension(cached_file)}"
-                _copy_media_file(cached_file, destination)
-                return destination
+                cached_file = BaseImage._find_modern_cache_file(source_path, md5_value)
+                if cached_file:
+                    destination = output_path / f"{md5_value}{_image_file_extension(cached_file)}"
+                    _copy_media_file(cached_file, destination)
+                    return destination
 
         return None
 
@@ -245,7 +258,7 @@ class BaseImage:
         return BaseImage._get_modern_cache_index(source_path).get(md5_value)
 
     @staticmethod
-    @lru_cache(maxsize=4)
+    @lru_cache(maxsize=16)
     def _get_modern_cache_index(source_path):
         if not source_path.is_dir():
             return {}
@@ -258,11 +271,17 @@ class BaseImage:
             for filename in filenames:
                 if filename.endswith('.tmp'):
                     continue
-                match = re.match(r'(?i)^([0-9a-f]{32})', filename)
+                match = re.search(
+                    r'(?i)(?<![0-9a-f])([0-9a-f]{32})(?![0-9a-f])',
+                    filename,
+                )
                 if not match:
                     continue
                 path = base_path / filename
-                if path.stat().st_size == 0:
+                try:
+                    if path.stat().st_size == 0:
+                        continue
+                except OSError:
                     continue
                 md5_value = match.group(1).lower()
                 current = candidates.get(md5_value)
@@ -273,7 +292,11 @@ class BaseImage:
     @staticmethod
     def _cache_file_rank(path, md5_value):
         parts = {part.lower() for part in path.parts}
-        return ('ori' not in parts, 'thumb' not in parts, path.stem.lower() != md5_value)
+        return (
+            'ori' not in parts,
+            not any('thumb' in part for part in parts),
+            path.stem.lower() != md5_value,
+        )
 
     def _get_content(self):
         pass
@@ -308,14 +331,21 @@ class BaseVoice:
     def _export_voice_file(file_name):
         if not file_name or not voice_path:
             return None
-        source = BaseVoice._get_voice_index(tuple(Path(path) for path in voice_source_paths)).get(
-            Path(file_name).name.lower()
+        index = BaseVoice._get_voice_index(
+            tuple(Path(path) for path in voice_source_paths)
         )
+        name = Path(file_name).name
+        source = index.get(name.lower())
+        if source is None:
+            source = index.get(Path(name).stem.lower())
         if source is None:
             return None
 
         destination_dir = Path(voice_path)
-        suffix = '.silk' if BaseVoice._is_silk(source) else source.suffix.lower()
+        if BaseVoice._is_silk(source):
+            suffix = '.silk'
+        else:
+            suffix = source.suffix.lower() or '.silk'
         destination = destination_dir / f'{source.stem}{suffix}'
         _copy_media_file(source, destination)
         return destination
@@ -333,8 +363,15 @@ class BaseVoice:
                 base_path = Path(directory)
                 for filename in filenames:
                     path = base_path / filename
-                    if path.is_file() and path.stat().st_size > 0:
-                        index.setdefault(filename.lower(), path)
+                    try:
+                        if not path.is_file() or path.stat().st_size <= 0:
+                            continue
+                    except OSError:
+                        continue
+                    index.setdefault(filename.lower(), path)
+                    stem = Path(filename).stem.lower()
+                    if stem != filename.lower():
+                        index.setdefault(stem, path)
         return index
 
     @staticmethod

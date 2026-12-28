@@ -53,6 +53,8 @@ def main():
     pic_path = Path(config["pic_path"])
     base_elements.pic_path = pic_path
     base_elements.pic_source_path = Path(config.get("pic_source_path", pic_path))
+    pic_source_paths = config.get("pic_source_paths") or [base_elements.pic_source_path]
+    base_elements.pic_source_paths = tuple(Path(path) for path in pic_source_paths)
     base_elements.voice_source_paths = tuple(
         Path(path) for path in config.get("voice_source_paths", [])
     )
@@ -99,7 +101,13 @@ def main():
                     '未命中的图片只能保留数据库提供的路径或 URL',
                     stats['misses'],
                     stats['images'],
-                    base_elements.pic_source_path,
+                    ', '.join(str(path) for path in base_elements.pic_source_paths),
+                )
+            elif stats['images'] and stats['misses']:
+                logging.info(
+                    '图片导出状态: 本地缓存成功导出 %d 个图片消息，未找到 %d 个',
+                    stats['hits'],
+                    stats['misses'],
                 )
             elif stats['hits']:
                 logging.info(
